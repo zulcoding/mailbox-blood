@@ -19,8 +19,15 @@ fn port() -> u16 needs { std.sys.Env } {
 
 // ---------- storage (append-only JSONL; ack = {"ack":<id>} record) ----------
 
-fn read_all() -> str needs { std.sys.Fs, std.sys.Env } {
-    try { std.sys.Fs.read_text(data_path())? } catch { _ => "" }
+// .None = storage unreadable (e.g. torn mid-UTF-8 tail makes read_text
+// fail Malformed): callers must fail closed (-32603), never treat it as
+// an empty mailbox and reuse ids. Missing file = genuinely empty.
+fn read_all() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let present = try { std.sys.Fs.exists(data_path())? } catch { _ => return .None }
+    if !present {
+        return .Some("")
+    }
+    try { .Some(std.sys.Fs.read_text(data_path())?) } catch { _ => .None }
 }
 
 // Classify one JSONL line consistently everywhere (load, ack, allocator):
@@ -29,7 +36,18 @@ fn read_all() -> str needs { std.sys.Fs, std.sys.Env } {
 // record is an object with ack>0 and no message id; whitespace variants
 // like {"ack" : 1} parse the same as {"ack":1}. Anything else is invalid
 // (e.g. a torn final line from a crashed append).
-fn classify(line: str) -> (bool, u64, u64) {
+fn classify(line_in: str) -> (bool, u64, u64) {
+    // Trim outer whitespace: a restored record may carry spaces/tabs/CR
+    // around the JSON object; it must stay readable and reserve its id.
+    let lo: u64 = 0
+    let hi: u64 = line_in.len()
+    while lo < hi && (line_in.byte(lo) == 32 || line_in.byte(lo) == 9 || line_in.byte(lo) == 13) {
+        lo += 1
+    }
+    while hi > lo && (line_in.byte(hi - 1) == 32 || line_in.byte(hi - 1) == 9 || line_in.byte(hi - 1) == 13) {
+        hi -= 1
+    }
+    let line = line_in[lo..hi].clone()
     let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
     let k = try { cur.kind()? } catch { _ => return (false, 0, 0) }
     if !(k is .Object) {
@@ -58,7 +76,7 @@ fn classify(line: str) -> (bool, u64, u64) {
 // so a post never reports success for a record glued onto a broken line.
 // A valid final record missing its newline is repaired with a separator.
 fn append_line(line: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let existing = read_all()
+    let existing = read_all() ?? return false
     let prefix = ""
     if existing.len() > 0 && !existing.ends_with("\n") {
         let tail = existing.clone()
@@ -112,12 +130,13 @@ struct Stored {
 // Phase 1: matching message lines (raw) + acked ids. Only id/recipient are
 // parsed per line; full field extraction happens for the sliced tail only.
 // filter_recipient "" = all; only_id 0 = all ids.
-fn load_lines(filter_recipient: str, only_id: u64) -> (Vec<str>, Vec<u64>)
+fn load_lines(filter_recipient: str, only_id: u64) -> Option<(Vec<str>, Vec<u64>)>
     needs { std.sys.Fs, std.sys.Env }
 {
     let lines: Vec<str> = []
     let acked_ids: Vec<u64> = []
-    for line in lines_of(read_all()) {
+    let text = read_all() ?? return .None
+    for line in lines_of(text) {
         let (valid, ack, mid) = classify(line.clone())
         if !valid {
             continue
@@ -138,7 +157,7 @@ fn load_lines(filter_recipient: str, only_id: u64) -> (Vec<str>, Vec<u64>)
         }
         lines.push(line.clone())
     }
-    (lines, acked_ids)
+    .Some((lines, acked_ids))
 }
 
 fn stored_of(line: str, acked_ids: Vec<u64>) -> Stored {
@@ -271,7 +290,8 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
     // restored {"ack" : 1} with no message must not let the next post
     // reuse id 1 and inherit that ack.
     let max_id: u64 = 0
-    for line in lines_of(read_all()) {
+    let text = read_all() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    for line in lines_of(text) {
         let (valid, ack, mid) = classify(line)
         if valid && ack > max_id {
             max_id = ack
@@ -309,7 +329,7 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
         }
     }
     let limit = opt_limit(args) ?? return rpc_error(id_raw, -32602, "invalid params: limit must be a non-negative integer")
-    let (lines, acked_ids) = load_lines(recipient, 0)
+    let (lines, acked_ids) = load_lines(recipient, 0) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
     let total = lines.len()
     let start = if total > limit { total - limit } else { 0 }
     let out = "{\"messages\":["
@@ -343,7 +363,7 @@ fn tool_ack(id_raw: str, args: std.json.Cursor) -> str
     if mid == 0 {
         return rpc_error(id_raw, -32602, "invalid params: id must be positive")
     }
-    let (lines, acked_ids) = load_lines("", mid)
+    let (lines, acked_ids) = load_lines("", mid) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
     let found: Option<Stored> = if lines.len() > 0 {
         .Some(stored_of(lines[0].clone(), acked_ids))
     } else {
@@ -567,6 +587,9 @@ fn url_decode(raw: str) -> Option<str> {
 fn query_recipient(req: http.Request) -> (bool, bool, str) {
     let q = try { std.text.from_utf8_slice(req.query())? } catch { _ => return (false, false, "") }
     for part in q.split("&") {
+        if part == "recipient" {
+            return (true, false, "")
+        }
         if part.starts_with("recipient=") {
             let raw = part[10..part.len()].clone()
             if raw.len() == 0 {

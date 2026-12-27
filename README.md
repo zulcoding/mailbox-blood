@@ -90,8 +90,8 @@ startup-to-healthz ~29 ms including process spawn + poll.
 
 `smoke_bench.py` asserts ~58 cases, all pass: healthz, 401s, initialize,
 ping, tools/list (4 tools), post→read→list with `acked:false`, ack →
-`acked:true` in read+list, ack idempotent + not-found `isError`, every
-JSON-RPC error code above (14 invalid-params shapes), id preservation
+`acked:true` in read+list, ack idempotent + not-found `isError`, JSON-RPC error codes above except `-32603` (covered in
+`regression.py`) (14 invalid-params shapes), id preservation
 (string/number/null), notifications (202, side effect stored), mixed and
 all-notification batches, id-bearing `notifications/*` → `-32601`
 (single + mixed batch), live SSE (subscribe → post from another
@@ -103,11 +103,12 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` covers torn-tail rejection, missing-newline repair,
-ack-spacing id allocation, SSE recipient decoding/absent-vs-empty,
-and storage-write failure `-32603`.
+`regression.py` covers torn-tail rejection (ASCII and mid-UTF-8),
+missing-newline repair, ack-spacing id allocation, outer-whitespace
+records, SSE recipient decoding/absent-vs-empty/bare, and
+storage read/write failure `-32603`.
 
-## Bench 2026-12-27 (fixture: 1000 seeded messages to bob, body 64 B;
+## Bench 2026-12-27, measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)
 
 | op | c1 p50 | c1 p99 | c1 rps | c10 p50 | c10 p99 | c10 rps |
@@ -122,8 +123,10 @@ Caveats: same-box loadgen, shared Oracle host (other
 bench containers running, load ~0.1–1.6) — relative numbers only.
 `Exchange.handle` runs on the reactor thread (`WorkerLane.None`), so c10
 latency ≈ 10× c1 with flat rps: the handler is serialized. Read/list are
-O(file) per call (parse id/recipient per line, extract fields only for
-the returned tail); post re-reads the file for the last id + appends.
+O(file) per call (classify validates id + four string fields per
+message line, extract fields only for the returned tail); post scans
+for the maximum validated message/ack id, rereads before append, and
+rejects a torn/invalid tail instead of appending onto it.
 
 Previous slice (buffered SSE, 3 tools, no fixture): post c1 p50 0.341ms,
 read p50 0.765ms on a ~1001-line file the bench itself had written.

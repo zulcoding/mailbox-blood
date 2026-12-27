@@ -10,6 +10,9 @@ Spawns disposable instances on loopback ports with crafted data files
   4. SSE ?recipient=Bob%20Smith matches "Bob Smith", not "Bob%20Smith";
      ?recipient= (empty) -> 400; absent -> global stream
   5. storage write failure (data path is a directory) -> -32603
+  6. torn tail mid-UTF-8: post/read fail -32603, no id reuse, file intact
+  7. valid record with outer whitespace: readable, id reserved
+  8. SSE bare ?recipient (no =) -> 400, never global
 """
 import http.client
 import json
@@ -190,6 +193,42 @@ resp, posted = srv.post(subject="nowhere")
 check("storage failure -32603",
       resp.get("error", {}).get("code") == -32603 and posted is None,
       json.dumps(resp)[:160])
+srv.stop()
+
+# 6. torn tail mid-UTF-8 -> fail closed
+fd, path = tempfile.mkstemp(suffix=".jsonl")
+raw = (MSG1 + "\n").encode() + b'{"id":2,"subject":"caf\xc3'
+with os.fdopen(fd, "wb") as f:
+    f.write(raw)
+srv = Server(path)
+resp, posted = srv.post(subject="after-utf8-torn")
+check("utf8 torn tail post rejected -32603",
+      resp.get("error", {}).get("code") == -32603 and posted is None,
+      json.dumps(resp)[:160])
+resp, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+check("utf8 torn tail read rejected -32603",
+      resp.get("error", {}).get("code") == -32603, json.dumps(resp)[:160])
+srv.stop()
+check("utf8 torn file unchanged", open(path, "rb").read() == raw)
+
+# 7. outer whitespace record readable + id reserved
+path = with_data("  \t" + MSG1 + " \r\n")
+srv = Server(path)
+_, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+check("whitespace record readable",
+      [m["subject"] for m in inbox["messages"]] == ["first"], json.dumps(inbox))
+resp, posted = srv.post(recipient="carol", subject="second")
+check("whitespace id reserved, next id=2",
+      posted is not None and posted["id"] == 2, json.dumps(resp)[:160])
+srv.stop()
+
+# 8. bare ?recipient -> 400
+path = with_data("")
+srv = Server(path)
+status, _ = srv.sse_status_and_events("/events?recipient", [])
+check("sse bare recipient 400", status == 400, str(status))
+status, _ = srv.sse_status_and_events("/events?x=1&recipient", [])
+check("sse bare recipient among params 400", status == 400, str(status))
 srv.stop()
 
 print("RESULT", "FAIL " + ",".join(FAILURES) if FAILURES else "ALL PASS")
