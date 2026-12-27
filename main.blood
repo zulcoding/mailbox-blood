@@ -149,22 +149,9 @@ fn ensure_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
         }
         let _ = db.exec("PRAGMA synchronous=FULL")?
         let _ = db.exec(
-            "CREATE TABLE IF NOT EXISTS messages (" +
-            "id INTEGER PRIMARY KEY, sender TEXT NOT NULL, " +
-            "recipient TEXT NOT NULL, subject TEXT NOT NULL, " +
-            "body TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0 " +
-            "CHECK (acked IN (0, 1)));" +
-            "CREATE TABLE IF NOT EXISTS acks (id INTEGER PRIMARY KEY);" +
-            "CREATE TABLE IF NOT EXISTS meta (" +
-            "key TEXT PRIMARY KEY, value TEXT NOT NULL);" +
-            "CREATE INDEX IF NOT EXISTS idx_messages_recipient_id " +
-            "ON messages (recipient, id);" +
-            "CREATE INDEX IF NOT EXISTS idx_messages_recipient_unread " +
-            "ON messages (recipient, acked, id);")?
+            "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1)));CREATE TABLE IF NOT EXISTS acks (id INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages (recipient, id);CREATE INDEX IF NOT EXISTS idx_messages_recipient_unread ON messages (recipient, acked, id);")?
         let _ = db.exec(
-            "INSERT OR IGNORE INTO meta (key, value) " +
-            "SELECT 'next_id', CAST(COALESCE(MAX(id), 0) + 1 AS TEXT) " +
-            "FROM (SELECT id FROM messages UNION ALL SELECT id FROM acks)")?
+            "INSERT OR IGNORE INTO meta (key, value) SELECT 'next_id', CAST(COALESCE(MAX(id), 0) + 1 AS TEXT) FROM (SELECT id FROM messages UNION ALL SELECT id FROM acks)")?
         true
     } catch { _ => false }
 }
@@ -286,14 +273,12 @@ fn maybe_import(mut db: bsqlite.Database) -> u64
                 astart = aend
             }
             let _ = tx.exec(
-                "UPDATE messages SET acked = 1 " +
-                "WHERE id IN (SELECT id FROM acks)")?
+                "UPDATE messages SET acked = 1 WHERE id IN (SELECT id FROM acks)")?
             let np: Vec<bsqlite.OwnedVal> = [
                 bsqlite.OwnedVal.text(std.text.show(max_id + 1)),
             ]
             let _ = tx.exec_params(
-                "INSERT INTO meta (key, value) VALUES ('next_id', ?) " +
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                "INSERT INTO meta (key, value) VALUES ('next_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 np.view_of())?
             let ip: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(path.clone())]
             let _ = tx.exec_params(
@@ -462,8 +447,7 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
                 bsqlite.OwnedVal.text(body.clone()),
             ]
             let _ = tx.exec_params(
-                "INSERT INTO messages (id, sender, recipient, subject, body, acked) " +
-                "VALUES (?, ?, ?, ?, ?, 0)", params.view_of())?
+                "INSERT INTO messages (id, sender, recipient, subject, body, acked) VALUES (?, ?, ?, ?, ?, 0)", params.view_of())?
             let np: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.text.show(next_id + 1))]
             let _ = tx.exec_params(
                 "UPDATE meta SET value = ? WHERE key = 'next_id'", np.view_of())?
@@ -538,7 +522,7 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
     let schema = try {
         db.query_params(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?",
-            [bsqlite.OwnedVal.text("messages")].view_of())?
+            [bsqlite.OwnedVal.text("messages")])?
     } catch { _ => {
         bsqlite.Database.close(move db)
         return rpc_error(id_raw, -32603, "internal error: storage read failed")
@@ -551,7 +535,7 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
     let count_rs = try {
         if filtered {
             db.query_params("SELECT COUNT(*) FROM messages WHERE recipient = ?",
-                [bsqlite.OwnedVal.text(recipient.clone())].view_of())?
+                [bsqlite.OwnedVal.text(recipient.clone())])?
         } else {
             db.query("SELECT COUNT(*) FROM messages")?
         }
@@ -569,15 +553,13 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
     let rows = try {
         if filtered {
             db.query_params(
-                "SELECT id, sender, recipient, subject, body, acked FROM messages " +
-                "WHERE recipient = ? ORDER BY id DESC LIMIT ?",
+                "SELECT id, sender, recipient, subject, body, acked FROM messages WHERE recipient = ? ORDER BY id DESC LIMIT ?",
                 [bsqlite.OwnedVal.text(recipient.clone()),
-                 bsqlite.OwnedVal.Int(limit.to_i64())].view_of())?
+                 bsqlite.OwnedVal.Int(limit.to_i64())])?
         } else {
             db.query_params(
-                "SELECT id, sender, recipient, subject, body, acked FROM messages " +
-                "ORDER BY id DESC LIMIT ?",
-                [bsqlite.OwnedVal.Int(limit.to_i64())].view_of())?
+                "SELECT id, sender, recipient, subject, body, acked FROM messages ORDER BY id DESC LIMIT ?",
+                [bsqlite.OwnedVal.Int(limit.to_i64())])?
         }
     } catch { _ => {
         bsqlite.Database.close(move db)
@@ -638,7 +620,7 @@ fn tool_ack(id_raw: str, args: std.json.Cursor) -> str
         db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<(u64, str)> {
             let rs = tx.query_params(
                 "SELECT recipient, acked FROM messages WHERE id = ?",
-                [bsqlite.OwnedVal.Int(mid.to_i64())].view_of())?
+                [bsqlite.OwnedVal.Int(mid.to_i64())])?
             if rs.len() == 0 {
                 return .Some((0, ""))
             }
@@ -651,9 +633,9 @@ fn tool_ack(id_raw: str, args: std.json.Cursor) -> str
                 return .None
             }
             let _ = tx.exec_params("INSERT OR IGNORE INTO acks (id) VALUES (?)",
-                [bsqlite.OwnedVal.Int(mid.to_i64())].view_of())?
+                [bsqlite.OwnedVal.Int(mid.to_i64())])?
             let _ = tx.exec_params("UPDATE messages SET acked = 1 WHERE id = ?",
-                [bsqlite.OwnedVal.Int(mid.to_i64())].view_of())?
+                [bsqlite.OwnedVal.Int(mid.to_i64())])?
             .Some((2, to))
         })?
     } catch { _ => .None }
