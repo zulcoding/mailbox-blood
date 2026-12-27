@@ -10,7 +10,8 @@ for what still needs a real-client dummy staging (Rizky gate).
 
 Usage:
   compat_probe.py <mailbox-blood-binary>   spawn disposable loopback
-                                           instances (dummy token,
+                                           instances (unique random
+                                           dummy token per instance,
                                            temp data, free ports with
                                            listener-ownership proof
                                            before any request,
@@ -20,19 +21,30 @@ Usage:
                                            strict mode + identity
                                            (incl. delayed child) +
                                            restart persistence +
-                                           URL-mode CLI-token)
+                                           session-store failure +
+                                           URL-mode validation/token)
   compat_probe.py http://127.0.0.1:PORT [token]
                                            probe an already-running
                                            DUMMY instance (strict-mode
                                            section skipped; never point
-                                           this at the live mailbox)
+                                           this at the live mailbox).
+                                           URL mode accepts ONLY that
+                                           canonical form (optionally
+                                           with a /mcp path): any other
+                                           scheme/host/path/query is
+                                           rejected before any request,
+                                           so it can never silently
+                                           probe a different endpoint.
 
 Spec basis: MCP 2025-03-26 and 2025-06-18 Streamable HTTP transport +
 lifecycle version negotiation.
 """
+import atexit
 import http.client
 import json
 import os
+import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -55,11 +67,70 @@ def check(label, cond, detail=""):
         FAILURES.append(label)
 
 
+class Headers:
+    """Response headers preserving EVERY field instance.
+
+    A plain dict keeps only the last repeated field, which let a
+    duplicated Allow/Access-Control-Allow-Origin hide behind the
+    expected value. Here .get() returns the value only when the
+    field appears exactly once (a duplicate yields a sentinel no
+    assertion accepts), .all() exposes every instance, and token
+    helpers poison their set on duplicates."""
+
+    DUPLICATE = "\x00duplicate-field\x00"
+
+    def __init__(self, pairs):
+        self._values = {}
+        for name, value in pairs:
+            self._values.setdefault(name.lower(), []).append(value.strip())
+
+    def all(self, name):
+        return list(self._values.get(name.lower(), []))
+
+    def count(self, name):
+        return len(self._values.get(name.lower(), []))
+
+    def get(self, name, default=None):
+        values = self._values.get(name.lower(), [])
+        if len(values) == 1:
+            return values[0]
+        if len(values) > 1:
+            return self.DUPLICATE + ",".join(values)
+        return default
+
+    def __contains__(self, name):
+        return name.lower() in self._values
+
+
 def header_tokens(headers, name):
     """Exact comma-separated header tokens, case-normalized.
-    Substring checks would accept Vary: X-Origin or Allow: XPOST."""
-    return {t.strip().lower() for t in headers.get(name, "").split(",")
-            if t.strip()}
+    Substring checks would accept Vary: X-Origin or Allow: XPOST;
+    a repeated field poisons the set instead of being folded."""
+    tokens = {t.strip().lower() for v in headers.all(name)
+              for t in v.split(",") if t.strip()}
+    if headers.count(name) > 1:
+        tokens.add(Headers.DUPLICATE)
+    return tokens
+
+
+def header_tokens_exact(headers, name):
+    """Like header_tokens but case-SENSITIVE: HTTP method names in
+    Allow / Access-Control-Allow-Methods are case-sensitive, so a
+    lowercased advertisement must not satisfy the assertion."""
+    tokens = {t.strip() for v in headers.all(name)
+              for t in v.split(",") if t.strip()}
+    if headers.count(name) > 1:
+        tokens.add(Headers.DUPLICATE)
+    return tokens
+
+
+_SID_RE = re.compile(r"mb-[0-9a-f]{32}\Z")
+
+
+def valid_sid(sid):
+    """Central session-id format: mb- + 128-bit lowercase hex.
+    A prefix check would accept the incomplete string 'mb-'."""
+    return isinstance(sid, str) and _SID_RE.fullmatch(sid) is not None
 
 
 class Client:
@@ -68,6 +139,14 @@ class Client:
     def __init__(self, port, token=TOKEN):
         self.port = port
         self.token = token
+        # Every session id this client has ever been issued, so
+        # freshness assertions compare against the complete set,
+        # not just the one value being replaced.
+        self.issued = []
+
+    def _note_issued(self, headers):
+        for sid in headers.all("mcp-session-id"):
+            self.issued.append(sid)
 
     def call(self, method, path="/mcp", body=None, headers=None,
              token="default", raw_body=None):
@@ -91,8 +170,9 @@ class Client:
         c.request(method, path, payload, h)
         r = c.getresponse()
         data = r.read().decode(errors="replace")
-        resp_headers = {k.lower(): v for k, v in r.getheaders()}
+        resp_headers = Headers(r.getheaders())
         c.close()
+        self._note_issued(resp_headers)
         return r.status, resp_headers, data
 
     def rpc(self, method, params=None, rid=1, headers=None, omit_id=False):
@@ -131,12 +211,14 @@ class Client:
         sock.close()
         head, _, resp_body = b"".join(chunks).partition(b"\r\n\r\n")
         status = int(head.split(b" ")[1])
-        headers = {}
+        pairs = []
         for line in head.split(b"\r\n")[1:]:
             if b":" in line:
                 k, v = line.split(b":", 1)
-                headers[k.strip().lower().decode(errors="replace")] = \
-                    v.strip().decode(errors="replace")
+                pairs.append((k.strip().decode(errors="replace"),
+                              v.strip().decode(errors="replace")))
+        headers = Headers(pairs)
+        self._note_issued(headers)
         return status, headers, resp_body.decode(errors="replace")
 
 
@@ -159,20 +241,29 @@ def probe(cli, strict=False):
             b"MCP-Protocol-Version: 2025-06-18",
         ] + extra, ping_body)[0]
 
-    def fresh_sid():
-        _, hh, _ = cli.initialize("2025-06-18")
-        return hh.get("mcp-session-id", "")
+    def initialize_fresh(label, version="2025-06-18", headers=None):
+        """Initialize and assert the issued id is well-formed AND
+        fresh against every id issued earlier in this run."""
+        before = set(cli.issued)
+        status, hh, resp = cli.initialize(version, headers=headers)
+        new_sid = hh.get("mcp-session-id", "")
+        check(f"[{tag}] {label} issues fresh well-formed session id",
+              status == 200 and valid_sid(new_sid)
+              and new_sid not in before
+              and hh.count("mcp-session-id") == 1,
+              f"{status} {new_sid}")
+        return status, hh, resp, new_sid
+
+    def fresh_sid(label="DELETE fixture initialize"):
+        return initialize_fresh(label)[3]
 
     # --- initialize negotiation ---
-    status, h, resp = cli.initialize("2025-06-18")
-    sid = h.get("mcp-session-id", "")
+    status, h, resp, sid = initialize_fresh(
+        "initialize 2025-06-18", "2025-06-18")
     check(f"[{tag}] initialize 2025-06-18 echoed",
           status == 200
           and resp["result"]["protocolVersion"] == "2025-06-18",
           f"{status} {json.dumps(resp)[:140]}")
-    check(f"[{tag}] initialize issues Mcp-Session-Id",
-          sid.startswith("mb-") and len(sid) == 35
-          and all(0x21 <= ord(ch) <= 0x7E for ch in sid), sid)
     check(f"[{tag}] initialize MCP-Protocol-Version header",
           h.get("mcp-protocol-version") == "2025-06-18", str(h.get("mcp-protocol-version")))
     check(f"[{tag}] initialize capabilities/serverInfo",
@@ -181,12 +272,13 @@ def probe(cli, strict=False):
 
     # Browser flow: the initialize response itself (the one issuing
     # the session) must expose both negotiated headers via CORS.
-    status, hc, resp = cli.initialize(
-        "2025-06-18", headers={"Origin": "http://127.0.0.1:9999"})
+    status, hc, resp, _cors_sid = initialize_fresh(
+        "CORS initialize", "2025-06-18",
+        headers={"Origin": "http://127.0.0.1:9999"})
     exposed = header_tokens(hc, "access-control-expose-headers")
     check(f"[{tag}] CORS initialize issues session + protocol header",
           status == 200
-          and hc.get("mcp-session-id", "").startswith("mb-")
+          and valid_sid(hc.get("mcp-session-id", ""))
           and hc.get("mcp-protocol-version") == "2025-06-18"
           and resp["result"]["protocolVersion"] == "2025-06-18",
           f"{status} {hc.get('mcp-session-id')}")
@@ -198,21 +290,24 @@ def probe(cli, strict=False):
           f"expose={hc.get('access-control-expose-headers')} "
           f"vary={hc.get('vary')}")
 
-    _, h2, resp = cli.initialize("2025-03-26")
-    sid26 = h2.get("mcp-session-id", "")
+    _, h2, resp, sid26 = initialize_fresh(
+        "initialize 2025-03-26", "2025-03-26")
     check(f"[{tag}] initialize 2025-03-26 echoed + own session",
           resp["result"]["protocolVersion"] == "2025-03-26"
-          and sid26 and sid26 != sid, f"{resp['result']['protocolVersion']} {sid26}")
+          and valid_sid(sid26) and sid26 != sid,
+          f"{resp['result']['protocolVersion']} {sid26}")
 
-    _, _, resp = cli.initialize("2024-11-05")
+    _, _, resp, _legacy_sid = initialize_fresh(
+        "initialize 2024-11-05", "2024-11-05")
     check(f"[{tag}] initialize 2024-11-05 legacy echoed",
           resp["result"]["protocolVersion"] == "2024-11-05")
 
-    status, h3, resp = cli.initialize("2099-01-01")
+    status, h3, resp, _negotiated_sid = initialize_fresh(
+        "unsupported version initialize", "2099-01-01")
     check(f"[{tag}] unsupported version negotiates to latest supported",
           status == 200
           and resp["result"]["protocolVersion"] == "2025-06-18"
-          and bool(h3.get("mcp-session-id")),
+          and valid_sid(h3.get("mcp-session-id", "")),
           f"{status} {json.dumps(resp)[:140]}")
 
     status, h4, resp = cli.rpc("initialize", {"capabilities": {}})
@@ -251,12 +346,20 @@ def probe(cli, strict=False):
     check(f"[{tag}] unknown session notification 404 (not 202)",
           status == 404, str(status))
 
-    # stale session id on initialize -> fresh session issued
-    status, h5, resp = cli.initialize("2025-06-18",
-                                      headers={"Mcp-Session-Id": "mb-" + "2" * 32})
-    check(f"[{tag}] initialize with stale session id issues fresh",
-          status == 200 and h5.get("mcp-session-id") not in (None, "", "mb-" + "2" * 32),
+    # MCP lifecycle: initialize carrying an unknown/terminated
+    # session id -> 404, no session issued; the client must
+    # re-initialize WITHOUT the id. A live id re-issues fresh.
+    status, h5, resp = cli.initialize(
+        "2025-06-18", headers={"Mcp-Session-Id": "mb-" + "2" * 32})
+    check(f"[{tag}] initialize with unknown session id 404, none issued",
+          status == 404 and "mcp-session-id" not in h5,
           f"{status} {h5.get('mcp-session-id')}")
+    status, h5, resp, live_reinit_sid = initialize_fresh(
+        "initialize with live session id", "2025-06-18",
+        headers={"Mcp-Session-Id": sid})
+    check(f"[{tag}] initialize with live session id re-issues fresh",
+          status == 200 and live_reinit_sid != sid,
+          f"{status} {live_reinit_sid}")
 
     # missing session: strict 400, default legacy-allow
     status, _, resp = cli.rpc("tools/list")
@@ -321,10 +424,12 @@ def probe(cli, strict=False):
                                      "Accept": "application/json;q=2, */*;q=1"})
     check(f"[{tag}] Accept malformed q on exact range 406",
           status == 406, str(status))
-    # RFC 9110 Accept structure: qvalue grammar, duplicate/malformed
-    # q anywhere fails closed, quoted parameters never invent ranges,
-    # media parameters do not match our parameterless representation,
-    # accept extensions after the weight do not affect matching.
+    # RFC 9110 Accept structure (12.5.1 + 5.6.6): qvalue grammar,
+    # duplicate/malformed q anywhere fails closed, quoted parameters
+    # never invent ranges, q is the weight wherever it appears and
+    # every other parameter is a media-type parameter regardless of
+    # position (no legacy accept extensions), empty parameter slots
+    # are grammatical, whitespace around "=" is not.
     for accept, want, label in (
             ("application/json;q=1.", 200, "q=1. valid"),
             ("application/json;q=0.", 406, "q=0. refuses"),
@@ -343,9 +448,25 @@ def probe(cli, strict=False):
              "media-param refusal does not match plain JSON"),
             ('application/json;profile="example"', 406,
              "media-param range alone does not match plain JSON"),
-            ('application/json;q=1;note="a;b,c"', 200,
-             "quoted comma/semicolon accept extension"),
-            ("application/json; q = 0.5", 200, "BWS around q"),
+            ("application/json;q=1;profile=example", 406,
+             "param after q is still a media parameter"),
+            ("application/json;profile=example;q=1", 406,
+             "param before q is a media parameter (order-free)"),
+            ("application/json;q=0;profile=example, */*;q=1", 200,
+             "param-after-q refusal does not match plain JSON"),
+            ('application/json;q=1;note="a;b,c"', 406,
+             "quoted comma/semicolon param after q"),
+            ("application/json; q = 0.5", 406,
+             "whitespace around = is malformed"),
+            ("application/json;q= 0.5", 406,
+             "whitespace after = is malformed"),
+            ("application/json ; q=0.5", 200,
+             "OWS around ; is grammatical"),
+            ("application/json;", 200, "empty parameter slot"),
+            ("application/json;;q=1", 200,
+             "empty slot before q"),
+            ("application/json;;q=0, */*;q=1", 406,
+             "empty slot, exact q=0 still refuses"),
             ("APPLICATION/JSON;Q=1", 200, "case-insensitive media/q"),
             ('application/json;q="1"', 406, "quoted q"),
             ("application/json;q=1.001", 406, "q above 1"),
@@ -354,7 +475,8 @@ def probe(cli, strict=False):
              "unterminated quoted parameter"),
             ("application/json;profile=a;profile=b;q=0, */*;q=1", 406,
              "duplicate media parameter"),
-            ("application/json;q=1;foo", 200, "bare accept extension"),
+            ("application/json;q=1;foo", 406,
+             "bare parameter after q malformed"),
             ("application/json;foo;q=1", 406, "bare media parameter"),
             ("application/json,, */*;q=0", 200,
              "empty list element ignored"),
@@ -419,11 +541,9 @@ def probe(cli, strict=False):
         token=None)
     check(f"[{tag}] CORS preflight loopback 204 + allow headers",
           status == 204
-          and {t.strip().upper() for t in
-               h7.get("access-control-allow-methods", "").split(",")}
+          and header_tokens_exact(h7, "access-control-allow-methods")
           == {"POST", "GET", "DELETE", "OPTIONS"}
-          and {t.strip().lower() for t in
-               h7.get("access-control-allow-headers", "").split(",")}
+          and header_tokens(h7, "access-control-allow-headers")
           == {"authorization", "content-type", "accept",
               "mcp-session-id", "mcp-protocol-version"}
           and h7.get("access-control-allow-origin") == "http://localhost:3000"
@@ -532,9 +652,9 @@ def probe(cli, strict=False):
         **session_headers(sid), "Accept": "text/event-stream"})
     check(f"[{tag}] GET /mcp 405 + Allow POST, DELETE, OPTIONS",
           status == 405
-          and {t.upper() for t in header_tokens(h8, "allow")}
+          and header_tokens_exact(h8, "allow")
           == {"POST", "DELETE", "OPTIONS"},
-          f"{status} allow={h8.get('allow')}")
+          f"{status} allow={h8.all('allow')}")
     status, _, _ = cli.call("GET", headers={
         "Mcp-Session-Id": "mb-" + "3" * 32, "Accept": "text/event-stream"})
     check(f"[{tag}] GET /mcp unknown session 404", status == 404, str(status))
@@ -571,7 +691,7 @@ def probe(cli, strict=False):
     for label, accept in (("JSON-only", "application/json"),
                           ("combined", ACCEPT_BOTH),
                           ("refuse-all", "*/*;q=0")):
-        dsid = fresh_sid()
+        dsid = fresh_sid(f"DELETE Accept {label} fixture initialize")
         status, _, _ = cli.call("DELETE", headers={
             **session_headers(dsid), "Accept": accept})
         check(f"[{tag}] DELETE Accept {label} 204",
@@ -588,14 +708,21 @@ def probe(cli, strict=False):
     status, _, _ = cli.call("DELETE", headers={
         "Accept": "text/event-stream"})
     check(f"[{tag}] DELETE without session id 400", status == 400, str(status))
-    # other session unaffected; re-initialize after 404 works
+    # other session unaffected; terminated id on initialize is 404
+    # (lifecycle), then re-initialize WITHOUT the id issues fresh.
     status, _, resp = cli.rpc("tools/list",
                               headers=session_headers(sid26, "2025-03-26"))
     check(f"[{tag}] other session survives DELETE", status == 200, str(status))
-    status, h10, resp = cli.initialize("2025-06-18")
-    check(f"[{tag}] re-initialize after termination issues new session",
-          status == 200 and h10.get("mcp-session-id") not in (None, "", sid),
+    status, h10, resp = cli.initialize(
+        "2025-06-18", headers={"Mcp-Session-Id": sid})
+    check(f"[{tag}] initialize with terminated session id 404, none issued",
+          status == 404 and "mcp-session-id" not in h10,
           f"{status} {h10.get('mcp-session-id')}")
+    status, h10, resp, reinit_sid = initialize_fresh(
+        "re-initialize after termination (no session id)", "2025-06-18")
+    check(f"[{tag}] re-initialize after termination issues new session",
+          status == 200 and reinit_sid != sid,
+          f"{status} {reinit_sid}")
 
 
 def free_port():
@@ -653,6 +780,20 @@ def _owns_listener(proc, port):
         listeners & _child_socket_inodes(proc.pid))
 
 
+_LIVE_SPAWNED = set()
+
+
+def _stop_live_spawned():
+    for srv in list(_LIVE_SPAWNED):
+        try:
+            srv.stop()
+        except Exception:
+            pass
+
+
+atexit.register(_stop_live_spawned)
+
+
 class Spawned:
     """Disposable dummy instance on a free loopback port.
 
@@ -664,20 +805,30 @@ class Spawned:
     sent; the attempt waits for the child to own the port or exit
     (bind failure), then retries on a new free port. Only after
     that proof does an initialize run, and it must still record
-    its session in THIS instance's temp .sessions file. An
-    occupier is therefore never written to, however slow the
-    child starts.
+    its session in THIS instance's temp .sessions file.
+
+    The connection itself is additionally bound to the verified
+    instance by a unique random token generated per Spawned (only
+    this child knows it): if the verified child dies and another
+    instance acquires the port between the ownership proof and a
+    later connect, that replacement rejects our authenticated
+    writes with 401 before any session/message state is touched.
+    An occupier is therefore never written to, however slow the
+    child starts or however the listener changes hands.
     Inherited MAILBOX_BLOOD_REQUIRE_SESSION / _ALLOWED_ORIGINS are
     cleared and the mode is set explicitly for both children, so
     a strict shell env cannot turn the "default" instance strict.
+    Live instances are registered for atexit cleanup, so an
+    exception mid-section cannot orphan a spawned server.
     """
 
     def __init__(self, binary, strict=False, data=None, extra_env=None,
-                 token=TOKEN):
+                 token=None):
         self.binary = binary
         self.strict = strict
         self.extra_env = extra_env or {}
-        self.token = token
+        self.token = token if token is not None \
+            else "dummy-" + secrets.token_hex(16)
         self.owns_data = data is None
         if data is None:
             fd, data = tempfile.mkstemp(suffix=".jsonl")
@@ -691,11 +842,15 @@ class Spawned:
             if self.owns_data:
                 self._unlink()
             raise
+        _LIVE_SPAWNED.add(self)
 
     def _unlink(self):
         for path in (self.data, self.data + ".sessions"):
             try:
-                os.unlink(path)
+                if os.path.isdir(path):
+                    os.rmdir(path)
+                else:
+                    os.unlink(path)
             except OSError:
                 pass
 
@@ -800,6 +955,7 @@ class Spawned:
             self.proc.wait()
 
     def stop(self, cleanup=True):
+        _LIVE_SPAWNED.discard(self)
         self._kill()
         if cleanup:
             self._unlink()
@@ -845,6 +1001,24 @@ def identity_probe(binary):
                   and data_after == data_before
                   and victim.proc.poll() is None,
                   f"occupier={occupier.port} own={victim.port}")
+            # Listener-connection binding: if the verified child
+            # died and this occupier acquired the port before our
+            # initialize connected, the write must still not land.
+            # Each Spawned has a unique token only its child knows,
+            # so the replacement answers 401 and records nothing.
+            check("[identity] spawn tokens are unique per instance",
+                  victim.token != occupier.token)
+            status, hh, _ = Client(
+                occupier.port, victim.token).initialize("2025-06-18")
+            with open(occupier.data + ".sessions", "rb") as f:
+                after = f.read()
+            with open(occupier.data, "rb") as f:
+                data_after = f.read()
+            check("[identity] replacement without spawn token "
+                  "cannot be written (401, files unchanged)",
+                  status == 401 and "mcp-session-id" not in hh
+                  and after == before and data_after == data_before,
+                  str(status))
         finally:
             victim.stop()
         # Deterministic delayed-start fixture: the child sleeps
@@ -883,19 +1057,24 @@ def identity_probe(binary):
 
 
 def persistence_probe(binary):
-    """Session + tombstone survive restart (file-backed sessions)."""
+    """Session + tombstone survive restart (file-backed sessions),
+    and the terminated lifecycle holds across restarts."""
     srv = Spawned(binary, strict=False)
     try:
-        cli = Client(srv.port)
+        cli = Client(srv.port, srv.token)
+        issued = set()
         _, h, _ = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
+        issued.add(sid)
+        check("[restart] initial session id well-formed",
+              valid_sid(sid), sid)
         cli.rpc("tools/call", {
             "name": "post_message",
             "arguments": {"sender": "probe", "recipient": "bob",
                           "subject": "persist-restart", "body": "b"}},
             headers=session_headers(sid))
         srv.restart()
-        cli = Client(srv.port)
+        cli = Client(srv.port, srv.token)
         status, _, resp = cli.rpc("tools/list",
                                   headers=session_headers(sid))
         check("[restart] session survives restart",
@@ -912,19 +1091,114 @@ def persistence_probe(binary):
             **session_headers(sid), "Accept": "application/json"})
         check("[restart] DELETE after restart 204", status == 204, str(status))
         srv.restart()
-        cli = Client(srv.port)
+        cli = Client(srv.port, srv.token)
         status, _, _ = cli.rpc("tools/list",
                                headers=session_headers(sid))
         check("[restart] terminated session stays 404 after restart",
               status == 404, str(status))
+        status, h, _ = cli.initialize(
+            "2025-06-18", headers={"Mcp-Session-Id": sid})
+        check("[restart] initialize with terminated id 404 after restart",
+              status == 404 and "mcp-session-id" not in h, str(status))
+        status, h, _ = cli.initialize("2025-06-18")
+        new_sid = h.get("mcp-session-id", "")
+        check("[restart] re-initialize without id fresh after restart",
+              status == 200 and valid_sid(new_sid)
+              and new_sid not in issued, f"{status} {new_sid}")
     finally:
         srv.stop()
 
 
-def url_mode_probe(binary):
+def store_failure_probe(binary):
+    """Session-store I/O failure is 500/-32603, never 404: clients
+    must not discard a live session for a storage outage, and the
+    same session works again once the store is restored."""
+    srv = Spawned(binary, strict=False)
+    try:
+        cli = Client(srv.port, srv.token)
+        _, h, _ = cli.initialize("2025-06-18")
+        sid = h.get("mcp-session-id", "")
+        sessions = srv.data + ".sessions"
+        with open(sessions, "rb") as f:
+            saved = f.read()
+        os.unlink(sessions)
+        os.mkdir(sessions)  # read_text on a directory fails
+        try:
+            status, _, resp = cli.rpc(
+                "ping", headers=session_headers(sid))
+            check("[store] ping with unreadable session store "
+                  "500/-32603 (not 404)",
+                  status == 500
+                  and resp.get("error", {}).get("code") == -32603,
+                  f"{status} {json.dumps(resp)[:120]}")
+            status, _, _ = cli.rpc(
+                "tools/list",
+                headers=session_headers("mb-" + "4" * 32))
+            check("[store] unknown id + broken store 500 (not 404)",
+                  status == 500, str(status))
+            status, _, _ = cli.call(
+                "DELETE", headers=session_headers(sid))
+            check("[store] DELETE with broken store 500 (not 404)",
+                  status == 500, str(status))
+            status, h, _ = cli.initialize(
+                "2025-06-18", headers={"Mcp-Session-Id": sid})
+            check("[store] initialize with live id + broken store 500",
+                  status == 500 and "mcp-session-id" not in h,
+                  str(status))
+            status, h, resp = cli.initialize("2025-06-18")
+            check("[store] initialize without id + broken store "
+                  "500/-32603, none issued",
+                  status == 500 and "mcp-session-id" not in h
+                  and resp.get("error", {}).get("code") == -32603,
+                  f"{status} {json.dumps(resp)[:120]}")
+        finally:
+            os.rmdir(sessions)
+            with open(sessions, "wb") as f:
+                f.write(saved)
+        status, _, resp = cli.rpc("ping", headers=session_headers(sid))
+        check("[store] same session works after store recovery",
+              status == 200 and "result" in resp, str(status))
+    finally:
+        srv.stop()
+
+
+def parse_url_target(target):
+    """Canonical URL-mode target -> port, or None to reject.
+
+    Only http://127.0.0.1:PORT (optionally /mcp) is accepted --
+    exactly the endpoint the client will contact. Any other
+    scheme (https), host (localhost, 127.0.0.2, [::1]), path,
+    query, fragment, userinfo, or missing/invalid port is
+    rejected BEFORE a client is constructed, so URL mode can
+    never silently probe a different instance than supplied."""
+    try:
+        u = urllib.parse.urlparse(target)
+        port = u.port
+    except ValueError:
+        return None
+    if u.scheme != "http" or port is None or not (1 <= port <= 65535):
+        return None
+    if u.netloc != f"127.0.0.1:{port}":
+        return None
+    if u.path not in ("", "/mcp") or u.query or u.fragment:
+        return None
+    return port
+
+
+def parse_result_count(stdout):
+    """Assertion count from a sub-run RESULT line, or None."""
+    match = re.search(r"^RESULT ALL PASS \((\d+) checks\)$",
+                      stdout, re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
+def url_mode_probe(binary, expected_checks):
     """Documented URL mode with a non-default CLI token: ordinary
     AND raw fixtures must both use it (raw used to hardcode the
-    module default, so valid raw checks got 401)."""
+    module default, so valid raw checks got 401). The parent
+    credits the sub-run only when it reports exactly the expected
+    assertion count -- a zero/shortened sub-run fails. Rejected
+    targets must exit nonzero having sent zero requests."""
     other = "other-dummy-token"
     srv = Spawned(binary, strict=False, token=other)
     try:
@@ -932,38 +1206,113 @@ def url_mode_probe(binary):
             [sys.executable, os.path.abspath(__file__),
              f"http://127.0.0.1:{srv.port}", other],
             capture_output=True, text=True, timeout=180)
+        count = parse_result_count(run.stdout)
         check("[url-mode] CLI token used for ordinary + raw requests",
-              run.returncode == 0 and "RESULT ALL PASS" in run.stdout,
-              (run.stdout.strip().splitlines() or [""])[-1]
-              if run.returncode == 0 else run.stdout[-400:])
+              run.returncode == 0 and count == expected_checks
+              and expected_checks > 0,
+              f"rc={run.returncode} sub-run checks={count} "
+              f"expected={expected_checks}")
+        check("[harness] zero-assertion sub-run is rejected",
+              parse_result_count("RESULT ALL PASS (0 checks)") == 0
+              and parse_result_count("RESULT ALL PASS") is None
+              and expected_checks > 0)
+        # Negative targets aimed at this live dummy port: every
+        # one must be rejected before any request, leaving the
+        # instance's files byte-identical.
+        with open(srv.data + ".sessions", "rb") as f:
+            sessions_before = f.read()
+        with open(srv.data, "rb") as f:
+            data_before = f.read()
+        rejected = (
+            f"https://127.0.0.1:{srv.port}",
+            f"http://127.0.0.2:{srv.port}",
+            f"http://localhost:{srv.port}",
+            f"http://127.0.0.1:{srv.port}/staging",
+            f"http://127.0.0.1:{srv.port}/mcp?x=1",
+            f"http://127.0.0.1:{srv.port}#frag",
+            f"http://user@127.0.0.1:{srv.port}",
+            "http://127.0.0.1",
+            f"http://127.0.0.1:{srv.port}/",
+        )
+        for target in rejected:
+            run = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), target, other],
+                capture_output=True, text=True, timeout=60)
+            check(f"[url-mode] rejected target {target}",
+                  run.returncode != 0
+                  and "rejected" in (run.stdout + run.stderr),
+                  f"rc={run.returncode}")
+        with open(srv.data + ".sessions", "rb") as f:
+            sessions_after = f.read()
+        with open(srv.data, "rb") as f:
+            data_after = f.read()
+        check("[url-mode] rejected targets sent zero requests "
+              "(files byte-identical)",
+              sessions_after == sessions_before
+              and data_after == data_before)
     finally:
         srv.stop()
+
+
+def harness_probe():
+    """Assertion-harness self-tests: repeated response fields and
+    case-folded method names must NOT satisfy the assertions."""
+    dup_allow = Headers([("Allow", "PUT"),
+                         ("Allow", "POST, DELETE, OPTIONS")])
+    check("[harness] duplicate Allow field fails token assertion",
+          header_tokens_exact(dup_allow, "allow")
+          != {"POST", "DELETE", "OPTIONS"})
+    lower = Headers([("Allow", "post, delete, options")])
+    check("[harness] lowercased Allow methods fail exact assertion",
+          header_tokens_exact(lower, "allow")
+          != {"POST", "DELETE", "OPTIONS"})
+    dup_acao = Headers([
+        ("Access-Control-Allow-Origin", "https://evil.example.com"),
+        ("Access-Control-Allow-Origin", "http://127.0.0.1:9999")])
+    check("[harness] duplicate ACAO fails equality assertion",
+          dup_acao.get("access-control-allow-origin")
+          != "http://127.0.0.1:9999")
+    check("[harness] incomplete session id 'mb-' is invalid",
+          not valid_sid("mb-") and valid_sid("mb-" + "a" * 32))
 
 
 def main():
     print("compat_probe: SIMULATOR of MCP client wire behaviour "
           "(not Dot/Gemini/ChatGPT/Muse live; dummy token, loopback)")
     target = sys.argv[1] if len(sys.argv) > 1 else "./mailbox-blood"
-    if target.startswith("http://") or target.startswith("https://"):
-        u = urllib.parse.urlparse(target)
+    if "://" in target:
+        port = parse_url_target(target)
+        if port is None or len(sys.argv) > 3:
+            print(f"rejected URL target {target!r}: URL mode accepts "
+                  "only http://127.0.0.1:PORT[/mcp] (dummy loopback); "
+                  "no request was sent", file=sys.stderr)
+            sys.exit(2)
         token = sys.argv[2] if len(sys.argv) > 2 else TOKEN
         print(f"probing already-running DUMMY instance at {target} "
               "(strict-mode + restart sections skipped)")
-        probe(Client(u.port, token), strict=False)
+        probe(Client(port, token), strict=False)
     else:
+        if len(sys.argv) > 2:
+            print(f"rejected extra arguments {sys.argv[2:]!r}: binary "
+                  "mode takes only the binary path", file=sys.stderr)
+            sys.exit(2)
+        harness_probe()
         srv = Spawned(target, strict=False)
         try:
-            probe(Client(srv.port), strict=False)
+            before = CHECKS[0]
+            probe(Client(srv.port, srv.token), strict=False)
+            default_checks = CHECKS[0] - before
         finally:
             srv.stop()
         srv = Spawned(target, strict=True)
         try:
-            probe(Client(srv.port), strict=True)
+            probe(Client(srv.port, srv.token), strict=True)
         finally:
             srv.stop()
         identity_probe(target)
         persistence_probe(target)
-        url_mode_probe(target)
+        store_failure_probe(target)
+        url_mode_probe(target, default_checks)
     print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
           else f"ALL PASS ({CHECKS[0]} checks)")
     sys.exit(1 if FAILURES else 0)

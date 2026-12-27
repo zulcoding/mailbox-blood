@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (60 checks) and `compat_probe.py` (205 checks). Performance numbers below are Oracle arm64.
+`regression.py` (86 checks) and `compat_probe.py` (269 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -68,8 +68,11 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   2025-03-26, legacy 2024-11-05); unsupported negotiates to
   2025-06-18; missing/non-string is `-32602` with no session issued
 - Successful `initialize` issues `Mcp-Session-Id: mb-<128-bit hex>`
-  + `MCP-Protocol-Version`; unknown/terminated session → `404`
-  (re-initialize cue), protocol header unsupported or mismatching
+  + `MCP-Protocol-Version`; unknown/terminated session → `404`,
+  including an `initialize` carrying such an id (re-initialize
+  without it; a live id re-issues fresh); session-store I/O
+  failure/corruption → `500`/`-32603`, never `404`, and the id
+  recovers with the store; protocol header unsupported or mismatching
   the negotiated session version → `400`, absent header assumed
   2025-03-26. Missing session id is served by default (legacy
   stateless CLI/daemon); `MAILBOX_BLOOD_REQUIRE_SESSION=1` → `400`
@@ -80,8 +83,10 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   */*;q=1` → 406 either order), repeated Accept fields combine;
   parsing is structural/quote-aware RFC 9110 (`q=1.` valid, duplicate
   or malformed `q` anywhere fails closed, quoted parameters never
-  invent ranges, media-parameter ranges do not match the plain
-  representation); empty/non-UTF-8 Accept fails closed; DELETE has no
+  invent ranges, parameters are media parameters regardless of
+  position relative to `q` — no accept extensions — empty parameter
+  slots grammatical, whitespace around `=` malformed);
+  empty/non-UTF-8 Accept fails closed; DELETE has no
   Accept requirement; non-JSON `Content-Type` → `415`; absent
   Accept allowed for legacy clients
 - `Origin`: absent allowed; present must be loopback or an exact
@@ -147,7 +152,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (60 checks) covers torn-tail rejection (ASCII and
+`regression.py` (86 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
@@ -155,10 +160,14 @@ failure (append path) `-32603`, and the PR #2 header matrix (DELETE
 Accept, Accept specificity/repeated fields, duplicate/non-UTF-8
 Origin + protocol, blank allowlist, session/tombstone restart
 persistence, RFC 9110 Accept structure, exact `Allow` tokens,
-listener-ownership-before-write, temp-fixture cleanup).
-`compat_probe.py` binary mode is 205 checks (99 default + 99 strict
-+ 2 occupied-port identity incl. delayed child + 4 restart
-+ 1 URL-mode CLI-token); both scripts print their exact count.
+listener-ownership-before-write, temp-fixture cleanup, terminated-
+on-initialize 404, session-store failure 500/-32603 + recovery,
+repeated-field header assertions, exception-path server cleanup).
+`compat_probe.py` binary mode is 269 checks (118 default + 118
+strict + 4 harness + 4 occupied-port identity incl. delayed child
+and token-bound replacement + 7 restart + 6 session-store failure
++ 12 URL-mode validation/token); both scripts print their exact
+count.
 
 ## Bench 2026-12-27, measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)

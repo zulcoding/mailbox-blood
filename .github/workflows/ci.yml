@@ -52,7 +52,7 @@ jobs:
           kill "$(cat /tmp/mb.pid)"
       - name: Regression (torn tail, ack spacing, SSE decode, -32603, compat, PR2 headers)
         run: python3 regression.py ./mailbox-blood
-      - name: MCP compat probe 205 checks (simulator, dummy loopback; not a real client)
+      - name: MCP compat probe 269 checks (simulator, dummy loopback; not a real client)
         run: python3 compat_probe.py ./mailbox-blood
       - name: Required files + pins
         run: |

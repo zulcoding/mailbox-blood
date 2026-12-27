@@ -36,11 +36,25 @@ Spawns disposable instances on loopback ports with crafted data files
      set), listener ownership proven via /proc before any request
      is sent to a spawned child, and every temporary fixture file
      is cleaned up.
+ 14. Astra/Sol PR#2 R3: Accept parameters are media parameters
+     regardless of position relative to q (no accept extensions;
+     empty parameter slots grammatical, whitespace around "="
+     malformed); initialize carrying an unknown/terminated session
+     id is 404 (re-initialize without it, fresh id vs every prior
+     id); session-store I/O failure is 500/-32603, never 404, and
+     the session recovers; each spawned instance has a unique
+     random token binding writes to the verified child; repeated
+     response fields / lowercased methods fail header assertions;
+     empty-token startup sends nothing to an occupier; spawned
+     servers are killed on exception paths (registry + context
+     manager), never orphaned.
 """
 import atexit
 import http.client
 import json
 import os
+import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -49,7 +63,6 @@ import tempfile
 import time
 
 BIN = sys.argv[1]
-TOKEN = "dummy-token"
 FAILURES = []
 CHECKS = [0]
 
@@ -71,6 +84,7 @@ def check(label, cond, detail=""):
 
 _TEMP_FILES = []
 _TEMP_DIRS = []
+_LIVE_SERVERS = set()
 
 
 def _register_file(path):
@@ -84,12 +98,25 @@ def temp_dir():
     return path
 
 
+def stop_live_servers():
+    """Terminate every still-running spawned server (idempotent).
+    Registered with atexit BEFORE temp cleanup, so an exception
+    mid-section (malformed JSON, failed decode, ...) cannot
+    orphan a server process while its fixture files vanish."""
+    for srv in list(_LIVE_SERVERS):
+        try:
+            srv.stop()
+        except Exception:
+            pass
+
+
 def cleanup_temps():
     """Remove every fixture-owned temp file/dir (idempotent).
     Server.stop() removes its own data/.sessions; this sweeps the
     rest (parent dirs, empty-token fixture) and runs at exit too,
     so repeated runs leave nothing behind. Restart keeps files:
     it never calls stop()."""
+    stop_live_servers()
     for path in _TEMP_FILES:
         for candidate in (path, path + ".sessions"):
             try:
@@ -103,10 +130,62 @@ def cleanup_temps():
 atexit.register(cleanup_temps)
 
 
+class Headers:
+    """Response headers preserving EVERY field instance: a plain
+    dict keeps only the last repeated field, letting a duplicated
+    Allow hide behind the expected value. .get() returns a value
+    only for a singleton field; duplicates yield a sentinel."""
+
+    DUPLICATE = "\x00duplicate-field\x00"
+
+    def __init__(self, pairs):
+        self._values = {}
+        for name, value in pairs:
+            self._values.setdefault(name.lower(), []).append(value.strip())
+
+    def all(self, name):
+        return list(self._values.get(name.lower(), []))
+
+    def count(self, name):
+        return len(self._values.get(name.lower(), []))
+
+    def get(self, name, default=None):
+        values = self._values.get(name.lower(), [])
+        if len(values) == 1:
+            return values[0]
+        if len(values) > 1:
+            return self.DUPLICATE + ",".join(values)
+        return default
+
+    def __contains__(self, name):
+        return name.lower() in self._values
+
+
 def header_tokens(headers, name):
-    """Exact comma-separated header tokens, case-normalized."""
-    return {t.strip().lower() for t in headers.get(name, "").split(",")
-            if t.strip()}
+    """Exact comma-separated header tokens, case-normalized;
+    a repeated field poisons the set instead of being folded."""
+    tokens = {t.strip().lower() for v in headers.all(name)
+              for t in v.split(",") if t.strip()}
+    if headers.count(name) > 1:
+        tokens.add(Headers.DUPLICATE)
+    return tokens
+
+
+def header_tokens_exact(headers, name):
+    """Case-SENSITIVE tokens: Allow method names are case-sensitive,
+    so a lowercased advertisement must fail the assertion."""
+    tokens = {t.strip() for v in headers.all(name)
+              for t in v.split(",") if t.strip()}
+    if headers.count(name) > 1:
+        tokens.add(Headers.DUPLICATE)
+    return tokens
+
+
+_SID_RE = re.compile(r"mb-[0-9a-f]{32}\Z")
+
+
+def valid_sid(sid):
+    return isinstance(sid, str) and _SID_RE.fullmatch(sid) is not None
 
 
 def _listener_inodes(port):
@@ -149,10 +228,30 @@ def _child_socket_inodes(pid):
 
 
 class Server:
+    """Disposable instance; use as a context manager where possible.
+
+    Every live Server is registered in _LIVE_SERVERS and killed by
+    the atexit cleanup before temp files are removed, so an
+    exception mid-section cannot orphan the child. Each instance
+    gets a unique random token only its child knows: if the
+    verified child dies and a replacement acquires the port, our
+    authenticated writes get 401 there instead of landing."""
+
     def __init__(self, data_path, extra_env=None):
         self.data_path = data_path
         self.extra_env = extra_env or {}
+        self.token = self.extra_env.get(
+            "MAILBOX_BLOOD_TOKEN", "dummy-" + secrets.token_hex(16))
+        self.proc = None
         self._start()
+        _LIVE_SERVERS.add(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
 
     def _start(self):
         # Free port per instance; inherited strict/allowlist env
@@ -168,7 +267,7 @@ class Server:
             env = dict(os.environ)
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
-            env.update(MAILBOX_BLOOD_TOKEN=TOKEN,
+            env.update(MAILBOX_BLOOD_TOKEN=self.token,
                        MAILBOX_BLOOD_DATA=self.data_path,
                        MAILBOX_BLOOD_PORT=str(self.port),
                        MAILBOX_BLOOD_HEARTBEAT_MS="1000",
@@ -228,6 +327,11 @@ class Server:
                     or health.get("status") != "ok":
                 raise RuntimeError(
                     f"unexpected /healthz {status} {body[:80]}")
+            listeners = _listener_inodes(self.port)
+            if len(listeners) != 1 or not (
+                    listeners & _child_socket_inodes(self.proc.pid)):
+                raise RuntimeError(
+                    "listener ownership lost after healthz")
             return
 
     def restart(self):
@@ -253,14 +357,16 @@ class Server:
         head, _, resp_body = b"".join(chunks).partition(b"\r\n\r\n")
         return int(head.split(b" ")[1]), resp_body.decode(errors="replace")
 
-    def call(self, method, path, body=None, token=TOKEN, headers=None):
+    def call(self, method, path, body=None, token="default", headers=None):
         status, _, data = self.call_h(method, path, body, token, headers)
         return status, data
 
-    def call_h(self, method, path, body=None, token=TOKEN, headers=None):
+    def call_h(self, method, path, body=None, token="default", headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         h = {"Content-Type": "application/json",
              "Accept": "application/json, text/event-stream"}
+        if token == "default":
+            token = self.token
         if token:
             h["Authorization"] = f"Bearer {token}"
         if headers:
@@ -273,7 +379,7 @@ class Server:
                   json.dumps(body) if body is not None else None, h)
         r = c.getresponse()
         data = r.read().decode()
-        resp_headers = {k.lower(): v for k, v in r.getheaders()}
+        resp_headers = Headers(r.getheaders())
         c.close()
         return r.status, resp_headers, data
 
@@ -294,7 +400,7 @@ class Server:
     def sse_status_and_events(self, path, posts, wait=0.8):
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                      f"Authorization: Bearer {TOKEN}\r\n"
+                      f"Authorization: Bearer {self.token}\r\n"
                       "Accept: text/event-stream\r\n\r\n").encode())
         sock.settimeout(5)
         buf = b""
@@ -325,14 +431,18 @@ class Server:
         return status, data.decode(errors="replace")
 
     def stop(self):
-        """Final stop: kill and remove fixture-owned data files.
-        Restart uses _start() directly, so files survive restarts
-        and are removed only here / by cleanup_temps()."""
-        self.proc.kill()
-        self.proc.wait()
-        if os.path.isdir(self.data_path):
-            shutil.rmtree(self.data_path, ignore_errors=True)
+        """Final stop (idempotent): kill/wait, then remove
+        fixture-owned data files. Restart uses _start() directly,
+        so files survive restarts and are removed only here / by
+        cleanup_temps() -- which kills live servers first."""
+        _LIVE_SERVERS.discard(self)
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait()
         for candidate in (self.data_path, self.data_path + ".sessions"):
+            if os.path.isdir(candidate):
+                shutil.rmtree(candidate, ignore_errors=True)
             try:
                 os.unlink(candidate)
             except OSError:
@@ -478,8 +588,15 @@ status, _ = srv.sse_status_and_events(
 check("sse duplicate encoded recipient 400", status == 400, str(status))
 srv.stop()
 
-# 10. empty token -> refuse to start, serve nothing
-empty_port = free_port()
+# 10. empty token -> refuse to start, serve nothing. The port is
+# deliberately occupied by an unrelated listener: the harness must
+# NOT send it a request to "prove" nothing is served (that write
+# would land on the occupier); the nonzero exit before bind is
+# the proof, and the occupier must see zero connections.
+occupier = socket.socket()
+occupier.bind(("127.0.0.1", 0))
+occupier.listen(1)
+empty_port = occupier.getsockname()[1]
 env = dict(os.environ, MAILBOX_BLOOD_TOKEN="",
            MAILBOX_BLOOD_DATA=with_data(""),
            MAILBOX_BLOOD_PORT=str(empty_port),
@@ -497,37 +614,43 @@ check("empty token startup refused", exited,
       f"rc={proc.returncode} out={out.strip()[:160]}")
 check("empty token error names the env var",
       "MAILBOX_BLOOD_TOKEN" in out, out.strip()[:160])
-served = False
+occupier.settimeout(0.3)
 try:
-    c = http.client.HTTPConnection("127.0.0.1", empty_port, timeout=2)
-    c.request("POST", "/mcp", json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-        {"Content-Type": "application/json"})
-    served = c.getresponse().status == 200
-    c.close()
-except OSError:
-    served = False
-check("empty token serves no unauthenticated /mcp", not served)
+    conn, _ = occupier.accept()
+    conn.close()
+    occupier_contacted = True
+except (socket.timeout, TimeoutError):
+    occupier_contacted = False
+occupier.close()
+check("empty token: occupier received zero connections",
+      not occupier_contacted)
 
 
 # 11. MCP compat: negotiation + session lifecycle (see compat_probe.py)
 path = with_data("")
 srv = Server(path)
-def init(version):
+issued11 = set()
+def init(version, headers=None):
     return srv.call_h("POST", "/mcp", {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": version, "capabilities": {},
-                   "clientInfo": {"name": "regression", "version": "0"}}})
+                   "clientInfo": {"name": "regression", "version": "0"}}},
+        headers=headers)
 status, h, data = init("2025-06-18")
 sid = h.get("mcp-session-id", "")
+issued11.add(sid)
 check("compat initialize echoes 2025-06-18 + session id",
       status == 200
       and json.loads(data)["result"]["protocolVersion"] == "2025-06-18"
-      and sid.startswith("mb-"), f"{status} {sid} {data[:120]}")
-status, _, data = init("2099-01-01")
-check("compat unsupported version negotiates to 2025-06-18",
-      json.loads(data)["result"]["protocolVersion"] == "2025-06-18",
+      and valid_sid(sid) and h.count("mcp-session-id") == 1,
+      f"{status} {sid} {data[:120]}")
+status, h, data = init("2099-01-01")
+negotiated_sid = h.get("mcp-session-id", "")
+check("compat unsupported version negotiates to 2025-06-18 + fresh id",
+      json.loads(data)["result"]["protocolVersion"] == "2025-06-18"
+      and valid_sid(negotiated_sid) and negotiated_sid not in issued11,
       data[:120])
+issued11.add(negotiated_sid)
 sh = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
 status, _ = srv.call("POST", "/mcp",
                      {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -542,14 +665,26 @@ status, h, _ = srv.call_h("GET", "/mcp", headers={
     **sh, "Accept": "text/event-stream"})
 check("compat GET /mcp 405 Allow POST, DELETE, OPTIONS exact",
       status == 405
-      and header_tokens(h, "allow") == {"post", "delete", "options"},
-      f"{status} {h.get('allow')}")
+      and header_tokens_exact(h, "allow") == {"POST", "DELETE", "OPTIONS"},
+      f"{status} {h.all('allow')}")
 status, _ = srv.call("DELETE", "/mcp", headers=sh)
 check("compat DELETE session 204", status == 204, str(status))
 status, _ = srv.call("POST", "/mcp",
                      {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
                      headers=sh)
 check("compat terminated session reuse 404", status == 404, str(status))
+status, h, _ = init("2025-06-18", headers={"Mcp-Session-Id": sid})
+check("compat initialize with terminated id 404, none issued",
+      status == 404 and "mcp-session-id" not in h, str(status))
+status, h, _ = init("2025-06-18",
+                    headers={"Mcp-Session-Id": "mb-" + "9" * 32})
+check("compat initialize with unknown id 404, none issued",
+      status == 404 and "mcp-session-id" not in h, str(status))
+status, h, _ = init("2025-06-18")
+reinit_sid = h.get("mcp-session-id", "")
+check("compat re-initialize without id fresh vs all prior ids",
+      status == 200 and valid_sid(reinit_sid)
+      and reinit_sid not in issued11, f"{status} {reinit_sid}")
 srv.stop()
 
 # 12. Astra/Sol PR#2 header/Accept/DELETE/persistence regressions.
@@ -558,19 +693,27 @@ srv.stop()
 path = with_data("")
 srv = Server(path, extra_env={
     "MAILBOX_BLOOD_ALLOWED_ORIGINS": ", ,https://allowed.example.com, "})
+issued12 = set()
 def init12():
     status, h, data = srv.call_h("POST", "/mcp", {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                    "clientInfo": {"name": "regression", "version": "0"}}})
-    return h.get("mcp-session-id", "")
+    new_sid = h.get("mcp-session-id", "")
+    check("pr2 initialize fresh well-formed session id",
+          status == 200 and valid_sid(new_sid)
+          and new_sid not in issued12
+          and h.count("mcp-session-id") == 1,
+          f"{status} {new_sid}")
+    issued12.add(new_sid)
+    return new_sid
 sid = init12()
 sh = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
 ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
 ping_raw = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
 def raw_ping(extra):
     return srv.raw("POST", [
-        f"Authorization: Bearer {TOKEN}".encode(),
+        f"Authorization: Bearer {srv.token}".encode(),
         b"Content-Type: application/json",
         f"Mcp-Session-Id: {sid}".encode(),
         b"MCP-Protocol-Version: 2025-06-18",
@@ -607,6 +750,15 @@ for accept, want, label in (
          "media-param refusal does not match plain JSON"),
         ('application/json;profile="example"', 406,
          "media-param range alone does not match plain JSON"),
+        ("application/json;q=1;profile=example", 406,
+         "param after q is a media parameter (no extensions)"),
+        ("application/json;q=0;profile=example, */*;q=1", 200,
+         "param-after-q refusal does not match plain JSON"),
+        ("application/json;q=1;foo", 406,
+         "bare parameter after q malformed"),
+        ("application/json;", 200, "empty parameter slot"),
+        ("application/json; q = 0.5", 406,
+         "whitespace around = malformed"),
 ):
     status, _ = srv.call("POST", "/mcp", ping,
                          headers={**sh, "Accept": accept})
@@ -621,7 +773,7 @@ check("pr2 non-UTF-8 Origin 403",
                 b"Origin: http://127.0.0.1/\xff"]) == 403)
 check("pr2 duplicate MCP-Protocol-Version 400",
       srv.raw("POST", [
-          f"Authorization: Bearer {TOKEN}".encode(),
+          f"Authorization: Bearer {srv.token}".encode(),
           b"Content-Type: application/json",
           b"Accept: application/json",
           f"Mcp-Session-Id: {sid}".encode(),
@@ -630,7 +782,7 @@ check("pr2 duplicate MCP-Protocol-Version 400",
       ], ping_raw)[0] == 400)
 check("pr2 non-UTF-8 MCP-Protocol-Version 400",
       srv.raw("POST", [
-          f"Authorization: Bearer {TOKEN}".encode(),
+          f"Authorization: Bearer {srv.token}".encode(),
           b"Content-Type: application/json",
           b"Accept: application/json",
           f"Mcp-Session-Id: {sid}".encode(),
@@ -668,6 +820,96 @@ status, _ = srv.call("POST", "/mcp",
 check("pr2 terminated session stays 404 after restart",
       status == 404, str(status))
 srv.stop()
+
+# 13. R3: session-store I/O failure 500/-32603 (never 404) +
+# recovery; header-assertion harness; exception-path cleanup.
+path = with_data("")
+with Server(path) as srv:
+    status, h, _ = srv.call_h("POST", "/mcp", {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "regression", "version": "0"}}})
+    ssid = h.get("mcp-session-id", "")
+    sh = {"Mcp-Session-Id": ssid, "MCP-Protocol-Version": "2025-06-18"}
+    sessions = path + ".sessions"
+    with open(sessions, "rb") as f:
+        saved = f.read()
+    os.unlink(sessions)
+    os.mkdir(sessions)
+    try:
+        status, data = srv.call("POST", "/mcp", ping, headers=sh)
+        check("pr2-r3 ping broken session store 500/-32603 (not 404)",
+              status == 500
+              and json.loads(data).get("error", {}).get("code") == -32603,
+              f"{status} {data[:120]}")
+        status, _ = srv.call("DELETE", "/mcp", headers=sh)
+        check("pr2-r3 DELETE broken session store 500 (not 404)",
+              status == 500, str(status))
+        status, h, data = srv.call_h("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18",
+                       "capabilities": {},
+                       "clientInfo": {"name": "regression",
+                                      "version": "0"}}})
+        check("pr2-r3 initialize broken store 500/-32603, none issued",
+              status == 500 and "mcp-session-id" not in h
+              and json.loads(data).get("error", {}).get("code") == -32603,
+              f"{status} {data[:120]}")
+    finally:
+        os.rmdir(sessions)
+        with open(sessions, "wb") as f:
+            f.write(saved)
+    status, _ = srv.call("POST", "/mcp", ping, headers=sh)
+    check("pr2-r3 same session works after store recovery",
+          status == 200, str(status))
+    # Corrupt record line is also a store failure, not unknown.
+    with open(sessions, "ab") as f:
+        f.write(b"garbage-record\n")
+    status, _ = srv.call("POST", "/mcp", ping, headers=sh)
+    check("pr2-r3 corrupt session record 500 (not 404)",
+          status == 500, str(status))
+    with open(sessions, "wb") as f:
+        f.write(saved)
+    status, _ = srv.call("POST", "/mcp", ping, headers=sh)
+    check("pr2-r3 session works after corrupt record removed",
+          status == 200, str(status))
+
+dup_allow = Headers([("Allow", "PUT"),
+                     ("Allow", "POST, DELETE, OPTIONS")])
+check("harness duplicate Allow field fails token assertion",
+      header_tokens_exact(dup_allow, "allow")
+      != {"POST", "DELETE", "OPTIONS"})
+check("harness lowercased Allow methods fail exact assertion",
+      header_tokens_exact(Headers([("Allow", "post, delete, options")]),
+                          "allow") != {"POST", "DELETE", "OPTIONS"})
+check("harness incomplete session id 'mb-' invalid",
+      not valid_sid("mb-") and valid_sid("mb-" + "a" * 32))
+
+# Exception inside a Server lifetime: child killed, files removed.
+orphan_path = with_data("")
+orphan_proc = None
+try:
+    with Server(orphan_path) as orphan_srv:
+        orphan_proc = orphan_srv.proc
+        raise RuntimeError("simulated malformed response")
+except RuntimeError:
+    pass
+check("exception path kills spawned server (no orphan)",
+      orphan_proc is not None and orphan_proc.poll() is not None)
+check("exception path removes fixture files",
+      not os.path.exists(orphan_path)
+      and not os.path.exists(orphan_path + ".sessions"))
+# Atexit registry path: a server nobody stopped is killed by
+# stop_live_servers() (what cleanup_temps/atexit runs first).
+registry_path = with_data("")
+registry_srv = Server(registry_path)
+registry_proc = registry_srv.proc
+stop_live_servers()
+check("atexit registry kills unstopped server",
+      registry_proc.poll() is not None
+      and registry_srv not in _LIVE_SERVERS)
+registry_srv.stop()  # idempotent second stop must not raise
+check("server stop is idempotent", True)
 
 _temp_snapshot = list(_TEMP_FILES) + [p + ".sessions"
                                       for p in _TEMP_FILES] \

@@ -29,10 +29,18 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
 - **Sessions**: a successful single-message `initialize` returns
   `Mcp-Session-Id: mb-<128-bit random hex>` (visible ASCII) plus
   `MCP-Protocol-Version: <negotiated>`. Later POST/GET/DELETE with
-  an unknown or terminated session id get **404** (the client's cue
-  to re-initialize); a known session whose `MCP-Protocol-Version`
-  header differs from the negotiated version gets **400**.
-  `initialize` carrying a stale session id issues a fresh one.
+  an unknown or terminated session id get **404**; so does an
+  `initialize` carrying such an id (2025-06-18 session lifecycle:
+  the client re-initializes **without** the id attached, and the
+  fresh id differs from every previously issued one). An
+  `initialize` carrying a *live* id re-issues fresh and leaves the
+  old session alone. A known session whose
+  `MCP-Protocol-Version` header differs from the negotiated
+  version gets **400**. A session-store I/O failure or corrupt
+  record is **500** with JSON-RPC `-32603`, never 404 — the client
+  must not discard a possibly-live session for a storage outage,
+  and the same id works again once the store is restored
+  (probe `[store]` + regression section 13).
   Sessions are file-backed (`<data>.sessions`, append-only
   `+id version` / `-id` records) and survive restart (probe +
   regression restart sections: session usable after restart,
@@ -66,16 +74,22 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   (exact > `type/*` > `*/*`): `application/json;q=0, */*;q=1`
   refuses JSON and `application/json;q=0.5, */*;q=0` allows it, in
   either order; repeated Accept fields combine into one list.
-  Parsing is structural and quote-aware (RFC 9110): `q=1.`/`q=0.`
-  are valid qvalues, whitespace is trimmed only around a parameter
-  (`q = 0.5` valid, `q=0. 5` malformed), a duplicate `q` or other
-  duplicate parameter, and a malformed range anywhere in the list
-  fail closed; commas/semicolons inside a quoted parameter never
-  invent a media range; parameters before the weight are media-type
-  parameters, so `application/json;profile="example";q=0, */*;q=1`
-  allows plain JSON via the wildcard (our representation carries
-  no such parameter), while parameters after the weight are accept
-  extensions; empty list elements are ignored. Contradictory
+  Parsing is structural and quote-aware (RFC 9110 §12.5.1 +
+  §5.6.6): `q=1.`/`q=0.` are valid qvalues, OWS is allowed around
+  `;` and an empty parameter slot (`application/json;`) is
+  grammatical, but whitespace around `=` is malformed
+  (`q = 0.5`, `q= 0.5`, `q=0. 5` all 406), as is a valueless
+  parameter; a duplicate `q` or other duplicate parameter, and a
+  malformed range anywhere in the list fail closed;
+  commas/semicolons inside a quoted parameter never invent a
+  media range. RFC 9110 removed accept extensions: `q` is the
+  weight wherever it appears and every other parameter is a
+  media-type parameter regardless of position, so both
+  `application/json;profile="example";q=0, */*;q=1` and
+  `application/json;q=0;profile=example, */*;q=1` allow plain JSON
+  via the wildcard (our representation carries no such parameter),
+  while `application/json;q=1;profile=example` alone does not
+  match plain JSON; empty list elements are ignored. Contradictory
   same-specificity ranges, empty, and non-UTF-8 Accept also fail
   closed (406). Absent Accept is allowed for
   legacy clients. Non-JSON `Content-Type` on POST → **415**
@@ -163,10 +177,11 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **205 checks** at this head (99 default + 99 strict
-+ 2 occupied-port identity + 4 restart persistence + 1 URL-mode
-CLI-token; the probe prints its own exact count,
-`RESULT ALL PASS (205 checks)`). Spawned instances use free
+Binary mode is **269 checks** at this head (118 default + 118
+strict + 4 harness self-tests + 4 occupied-port identity + 7
+restart persistence + 6 session-store failure + 12 URL-mode
+validation/token; the probe prints its own exact count,
+`RESULT ALL PASS (269 checks)`). Spawned instances use free
 loopback ports and prove listener ownership before sending any
 request: the sole LISTEN socket on the port (`/proc/net/tcp`) must
 belong to the spawned child (`/proc/<pid>/fd`); while it is absent
@@ -175,11 +190,20 @@ deterministic identity fixture — nothing is sent, the bind-failed
 child exits, and the attempt retries on a new port with the
 occupier's data/session files byte-identical. Only then does
 initialize run, and it must record in the instance's own
-`.sessions` file. Inherited `MAILBOX_BLOOD_REQUIRE_SESSION` /
-`MAILBOX_BLOOD_ALLOWED_ORIGINS` are cleared with the mode set
-explicitly per child. URL mode runs the 99 default-mode checks
-only, and its CLI token is used for raw fixtures too (proven
-against a non-default dummy token in binary mode).
+`.sessions` file. Writes are additionally bound to the verified
+instance by a unique random token per spawned instance (only that
+child knows it): a replacement that acquires the port after the
+ownership proof answers 401 and records nothing. Inherited
+`MAILBOX_BLOOD_REQUIRE_SESSION` / `MAILBOX_BLOOD_ALLOWED_ORIGINS`
+are cleared with the mode set explicitly per child. URL mode
+accepts only the canonical `http://127.0.0.1:PORT[/mcp]` form —
+any other scheme/host/path/query/fragment/userinfo/missing port
+is rejected before any request is sent (negative fixtures prove
+zero requests via byte-identical files) — runs the 118
+default-mode checks only, uses its CLI token for raw fixtures
+too, and the parent credits the sub-run only when it reports
+exactly the expected assertion count (a zero/shortened sub-run
+fails).
 
 ## What a real-client proof would take (Rizky gate)
 
