@@ -22,6 +22,13 @@ Spawns disposable instances on loopback ports with crafted data files
      latest), Mcp-Session-Id issuance, unknown session 404, DELETE
      termination then reuse 404, GET /mcp 405 (full matrix in
      compat_probe.py, a simulator -- not a real client)
+ 12. Astra/Sol PR#2: DELETE has no SSE Accept requirement; Accept
+     most-specific range wins (exact q=0 beats wildcard q=1, either
+     order) and repeated Accept fields combine; duplicate/non-UTF-8
+     Origin + MCP-Protocol-Version fail closed; blank allowlist
+     entries never match an empty Origin; session + tombstone
+     survive restart. Free ports, inherited strict/allowlist env
+     cleared (full matrix also in compat_probe.py).
 """
 import http.client
 import json
@@ -35,36 +42,94 @@ import time
 BIN = sys.argv[1]
 TOKEN = "dummy-token"
 FAILURES = []
-PORT = [18210]
+CHECKS = [0]
+
+
+def free_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
 
 
 def check(label, cond, detail=""):
+    CHECKS[0] += 1
     print(("PASS " if cond else "FAIL ") + label + (f"  {detail}" if detail else ""))
     if not cond:
         FAILURES.append(label)
 
 
 class Server:
-    def __init__(self, data_path):
-        PORT[0] += 1
-        self.port = PORT[0]
-        env = dict(os.environ, MAILBOX_BLOOD_TOKEN=TOKEN,
-                   MAILBOX_BLOOD_DATA=data_path,
+    def __init__(self, data_path, extra_env=None):
+        self.data_path = data_path
+        self.extra_env = extra_env or {}
+        self._start()
+
+    def _start(self):
+        # Free port per instance; inherited strict/allowlist env
+        # cleared so a strict shell cannot change fixture semantics.
+        self.port = free_port()
+        env = dict(os.environ)
+        env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
+        env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
+        env.update(MAILBOX_BLOOD_TOKEN=TOKEN,
+                   MAILBOX_BLOOD_DATA=self.data_path,
                    MAILBOX_BLOOD_PORT=str(self.port),
-                   MAILBOX_BLOOD_HEARTBEAT_MS="1000")
+                   MAILBOX_BLOOD_HEARTBEAT_MS="1000",
+                   MAILBOX_BLOOD_REQUIRE_SESSION="0",
+                   MAILBOX_BLOOD_ALLOWED_ORIGINS="")
+        env.update(self.extra_env)
         self.proc = subprocess.Popen([BIN], env=env,
                                      stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
         deadline = time.time() + 10
         while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"server exited rc={self.proc.returncode} "
+                    f"(port {self.port} occupied?)")
             try:
-                status, _ = self.call("GET", "/healthz", token=None)
-                if status == 200:
+                status, body = self.call("GET", "/healthz", token=None)
+                if status == 200 and "mailbox-blood" in body:
+                    # Settle: a child that lost the bind race to an
+                    # unrelated instance exits here, before any
+                    # state-changing test request is sent to it.
+                    time.sleep(0.2)
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(
+                            f"server exited rc={self.proc.returncode} "
+                            f"(port {self.port} owned by unrelated instance)")
                     return
             except OSError:
                 pass
             time.sleep(0.05)
+        self.proc.kill()
+        self.proc.wait()
         raise RuntimeError(f"server on {self.port} did not start")
+
+    def restart(self):
+        self.proc.kill()
+        self.proc.wait()
+        self._start()
+
+    def raw(self, method, header_lines, body=None, path="/mcp"):
+        payload = body or b""
+        lines = [f"{method} {path} HTTP/1.1".encode(),
+                 b"Host: 127.0.0.1", b"Connection: close"]
+        lines += header_lines
+        lines.append(f"Content-Length: {len(payload)}".encode())
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        sock.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + payload)
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        sock.close()
+        head, _, resp_body = b"".join(chunks).partition(b"\r\n\r\n")
+        return int(head.split(b" ")[1]), resp_body.decode(errors="replace")
 
     def call(self, method, path, body=None, token=TOKEN, headers=None):
         status, _, data = self.call_h(method, path, body, token, headers)
@@ -77,7 +142,11 @@ class Server:
         if token:
             h["Authorization"] = f"Bearer {token}"
         if headers:
-            h.update(headers)
+            for k, v in headers.items():
+                if v is None:
+                    h.pop(k, None)
+                else:
+                    h[k] = v
         c.request(method, path,
                   json.dumps(body) if body is not None else None, h)
         r = c.getresponse()
@@ -277,8 +346,7 @@ check("sse duplicate encoded recipient 400", status == 400, str(status))
 srv.stop()
 
 # 10. empty token -> refuse to start, serve nothing
-PORT[0] += 1
-empty_port = PORT[0]
+empty_port = free_port()
 env = dict(os.environ, MAILBOX_BLOOD_TOKEN="",
            MAILBOX_BLOOD_DATA=with_data(""),
            MAILBOX_BLOOD_PORT=str(empty_port),
@@ -349,5 +417,106 @@ status, _ = srv.call("POST", "/mcp",
 check("compat terminated session reuse 404", status == 404, str(status))
 srv.stop()
 
-print("RESULT", "FAIL " + ",".join(FAILURES) if FAILURES else "ALL PASS")
+# 12. Astra/Sol PR#2 header/Accept/DELETE/persistence regressions.
+# Blank allowlist entries (", ,") must not match an empty Origin,
+# while the real entry still works.
+path = with_data("")
+srv = Server(path, extra_env={
+    "MAILBOX_BLOOD_ALLOWED_ORIGINS": ", ,https://allowed.example.com, "})
+def init12():
+    status, h, data = srv.call_h("POST", "/mcp", {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "regression", "version": "0"}}})
+    return h.get("mcp-session-id", "")
+sid = init12()
+sh = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
+ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+ping_raw = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+def raw_ping(extra):
+    return srv.raw("POST", [
+        f"Authorization: Bearer {TOKEN}".encode(),
+        b"Content-Type: application/json",
+        f"Mcp-Session-Id: {sid}".encode(),
+        b"MCP-Protocol-Version: 2025-06-18",
+    ] + extra, ping_raw)[0]
+check("pr2 empty Origin 403 despite blank allowlist entries",
+      raw_ping([b"Accept: application/json", b"Origin:"]) == 403)
+status, _ = srv.call("POST", "/mcp", ping, headers={
+    **sh, "Origin": "https://allowed.example.com"})
+check("pr2 allowlisted Origin still allowed", status == 200, str(status))
+status, _ = srv.call("POST", "/mcp", ping, headers={
+    **sh, "Origin": "https://evil.example.com"})
+check("pr2 foreign Origin 403 with allowlist set", status == 403, str(status))
+for accept in ("application/json;q=0, */*;q=1",
+               "*/*;q=1, application/json;q=0"):
+    status, _ = srv.call("POST", "/mcp", ping,
+                         headers={**sh, "Accept": accept})
+    check(f"pr2 Accept exact q=0 beats wildcard ({accept}) 406",
+          status == 406, str(status))
+check("pr2 repeated Accept fields combine 200",
+      raw_ping([b"Accept: text/event-stream",
+                b"Accept: application/json"]) == 200)
+check("pr2 repeated Accept exact q=0 + wildcard q=1 406",
+      raw_ping([b"Accept: application/json;q=0",
+                b"Accept: */*;q=1"]) == 406)
+check("pr2 duplicate Origin allowed+foreign 403",
+      raw_ping([b"Accept: application/json",
+                b"Origin: http://127.0.0.1:9999",
+                b"Origin: https://evil.example.com"]) == 403)
+check("pr2 non-UTF-8 Origin 403",
+      raw_ping([b"Accept: application/json",
+                b"Origin: http://127.0.0.1/\xff"]) == 403)
+check("pr2 duplicate MCP-Protocol-Version 400",
+      srv.raw("POST", [
+          f"Authorization: Bearer {TOKEN}".encode(),
+          b"Content-Type: application/json",
+          b"Accept: application/json",
+          f"Mcp-Session-Id: {sid}".encode(),
+          b"MCP-Protocol-Version: 2025-06-18",
+          b"MCP-Protocol-Version: 2025-06-18",
+      ], ping_raw)[0] == 400)
+check("pr2 non-UTF-8 MCP-Protocol-Version 400",
+      srv.raw("POST", [
+          f"Authorization: Bearer {TOKEN}".encode(),
+          b"Content-Type: application/json",
+          b"Accept: application/json",
+          f"Mcp-Session-Id: {sid}".encode(),
+          b"MCP-Protocol-Version: \xff",
+      ], ping_raw)[0] == 400)
+# DELETE: JSON-only / combined / absent Accept all terminate.
+for label, headers in (("JSON-only", {**sh, "Accept": "application/json"}),
+                       ("combined", {**sh, "Accept":
+                                     "application/json, text/event-stream"}),
+                       ("absent", {**sh, "Accept": None})):
+    dsid = init12()
+    status, _ = srv.call("DELETE", "/mcp", headers={
+        **headers, "Mcp-Session-Id": dsid})
+    check(f"pr2 DELETE Accept {label} 204", status == 204, str(status))
+    status, _ = srv.call("POST", "/mcp", ping, headers={
+        "Mcp-Session-Id": dsid, "MCP-Protocol-Version": "2025-06-18"})
+    check(f"pr2 DELETE Accept {label} reuse 404", status == 404, str(status))
+# Session persistence across restart, then tombstone persistence.
+psid = init12()
+srv.restart()
+status, _ = srv.call("POST", "/mcp",
+                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                     headers={"Mcp-Session-Id": psid,
+                              "MCP-Protocol-Version": "2025-06-18"})
+check("pr2 session survives restart", status == 200, str(status))
+status, _ = srv.call("DELETE", "/mcp", headers={
+    "Mcp-Session-Id": psid, "MCP-Protocol-Version": "2025-06-18",
+    "Accept": "application/json"})
+check("pr2 DELETE after restart 204", status == 204, str(status))
+srv.restart()
+status, _ = srv.call("POST", "/mcp",
+                     {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                     headers={"Mcp-Session-Id": psid,
+                              "MCP-Protocol-Version": "2025-06-18"})
+check("pr2 terminated session stays 404 after restart",
+      status == 404, str(status))
+srv.stop()
+
+print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
+      else f"ALL PASS ({CHECKS[0]} checks)")
 sys.exit(1 if FAILURES else 0)

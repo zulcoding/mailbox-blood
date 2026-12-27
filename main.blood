@@ -704,35 +704,221 @@ fn lower_ascii(s: str) -> str {
     try { std.text.from_utf8_slice(out)? } catch { _ => s.clone() }
 }
 
-// Accept handling: absent header allows anything (legacy clients);
-// a present header must allow the media type we will return
-// (exact, */*, or type/*; q=0 entries do not count), else 406.
-// POST returns application/json only, so an Accept of only
-// text/event-stream is refused instead of silently returning JSON.
-fn accept_allows(accept: Option<str>, media: str) -> bool {
-    let value = accept ?? return true
-    let wild = media.split("/")[0].clone()
-    wild.push("/*")
-    for part in value.split(",") {
-        let params = part.split(";")
-        let token = lower_ascii(params[0].trim().clone())
-        if token != media && token != "*/*" && token != wild {
-            continue
+// Raw header access. http.Request.header returns only the FIRST
+// matching field and treats a non-UTF-8 value as absent, which let
+// a second (disallowed) Origin hide behind a first, and a malformed
+// Origin / MCP-Protocol-Version evade validation entirely. Parse
+// the header-lines span ourselves so duplicates and non-UTF-8
+// values are visible and can fail closed. `valid` is false when
+// any matching value is not UTF-8; values holds the decodable ones.
+struct HeaderValues {
+    present: bool,
+    valid: bool,
+    values: Vec<str>,
+}
+
+fn header_values(req: http.Request, name: str) -> HeaderValues {
+    let raw: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let end0: u64 = start + req.head.headers.len.to_u64()
+    let end: u64 = if end0 <= raw.len { end0 } else { raw.len }
+    let values: Vec<str> = []
+    let present = false
+    let valid = true
+    let pos: u64 = start
+    while pos < end {
+        let line_end: u64 = pos
+        while line_end < end && raw[line_end] != 10 {
+            line_end += 1
         }
-        let refused = false
-        let i: u64 = 1
-        while i < params.len() {
-            let param = lower_ascii(params[i].trim().clone())
-            if param == "q=0" || param == "q=0.0" || param == "q=0.00" || param == "q=0.000" {
-                refused = true
+        let content_end: u64 = line_end
+        if content_end > pos && raw[content_end - 1] == 13 {
+            content_end -= 1
+        }
+        let colon: i64 = -1
+        let i: u64 = pos
+        while i < content_end {
+            if raw[i] == 58 {
+                colon = i.to_i64()
+                break
             }
             i += 1
         }
-        if !refused {
-            return true
+        if colon >= 0 {
+            // Trim OWS around the field name too, so "Origin : x"
+            // cannot evade matching if the parser accepts it.
+            let name_start: u64 = pos
+            let name_end: u64 = colon.to_u64()
+            while name_start < name_end && (raw[name_start] == 32 || raw[name_start] == 9) {
+                name_start += 1
+            }
+            while name_end > name_start && (raw[name_end - 1] == 32 || raw[name_end - 1] == 9) {
+                name_end -= 1
+            }
+            if name_end - name_start == name.len() {
+                let matches = true
+                let j: u64 = 0
+                while j < name.len() {
+                    let a = raw[name_start + j]
+                    let b = name.byte(j)
+                    let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+                    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+                    if al != bl {
+                        matches = false
+                    }
+                    j += 1
+                }
+                if matches {
+                    present = true
+                    let vstart: u64 = colon.to_u64() + 1
+                    let vend: u64 = content_end
+                    while vstart < vend && (raw[vstart] == 32 || raw[vstart] == 9) {
+                        vstart += 1
+                    }
+                    while vend > vstart && (raw[vend - 1] == 32 || raw[vend - 1] == 9) {
+                        vend -= 1
+                    }
+                    let decoded: Option<str> = try { .Some(std.text.from_utf8_slice(raw[vstart..vend])?) } catch { _ => .None }
+                    if decoded is .Some(v) {
+                        values.push(v)
+                    } else {
+                        valid = false
+                    }
+                }
+            }
+        }
+        pos = if line_end < end { line_end + 1 } else { end }
+    }
+    HeaderValues { present: present, valid: valid, values: values }
+}
+
+// The single value of a singleton header, or .None when absent,
+// duplicated, or non-UTF-8. Callers distinguish absent from
+// malformed via HeaderValues.present and fail closed on the latter.
+fn single_header(h: HeaderValues) -> Option<str> {
+    if h.present && h.valid && h.values.len() == 1 {
+        .Some(h.values[0].clone())
+    } else {
+        .None
+    }
+}
+
+// qvalue in thousandths (0..1000), or -1 when malformed. Accepts
+// exactly the RFC 9110 forms: 0, 0.xxx (1-3 digits), 1, 1.000.
+fn parse_qvalue(rest: str) -> i64 {
+    if rest == "0" {
+        return 0
+    }
+    if rest == "1" {
+        return 1000
+    }
+    if rest.len() < 3 || rest.len() > 5 || rest.byte(1) != 46 {
+        return -1
+    }
+    let whole = rest.byte(0)
+    if whole != 48 && whole != 49 {
+        return -1
+    }
+    let frac: i64 = 0
+    let scale: i64 = 100
+    let i: u64 = 2
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b < 48 || b > 57 {
+            return -1
+        }
+        frac += (b - 48).to_i64() * scale
+        scale = scale / 10
+        i += 1
+    }
+    if whole == 49 {
+        if frac == 0 { 1000 } else { -1 }
+    } else {
+        frac
+    }
+}
+
+// Accept handling: absent header allows anything (legacy clients);
+// a present header must allow the media type we will return, else
+// 406. Repeated Accept fields combine into one list (RFC 9110).
+// The MOST SPECIFIC matching media range decides (exact > type/* >
+// */*), so "application/json;q=0, */*;q=1" refuses JSON and
+// "application/json;q=0.5, */*;q=0" allows it, in either order.
+// Contradictory ranges at the same specificity, a malformed q, or
+// a non-UTF-8 Accept fail closed. POST returns application/json
+// only, so an Accept of only text/event-stream is refused instead
+// of silently returning JSON.
+fn accept_allows(accept: HeaderValues, media: str) -> bool {
+    if !accept.present {
+        return true
+    }
+    if !accept.valid {
+        return false
+    }
+    let wild = media.split("/")[0].clone()
+    wild.push("/*")
+    let best_spec: i64 = -1
+    let best_refused = false
+    let best_positive = false
+    for value in accept.values {
+        for part in value.split(",") {
+            let params = part.split(";")
+            let token = lower_ascii(params[0].trim().clone())
+            let spec: i64 = if token == media {
+                2
+            } else if token == wild {
+                1
+            } else if token == "*/*" {
+                0
+            } else {
+                -1
+            }
+            if spec < 0 {
+                continue
+            }
+            let q: i64 = 1000
+            let malformed = false
+            let i: u64 = 1
+            while i < params.len() {
+                // Compact "q = 0" / "q= 0" spellings before matching.
+                let lowered = lower_ascii(params[i].trim().clone())
+                let compact_bytes: Vec<u8> = []
+                let k: u64 = 0
+                while k < lowered.len() {
+                    let b = lowered.byte(k)
+                    if b != 32 && b != 9 {
+                        compact_bytes.push(b)
+                    }
+                    k += 1
+                }
+                let param = try { std.text.from_utf8_slice(compact_bytes)? } catch { _ => "" }
+                if param.starts_with("q=") {
+                    let parsed = parse_qvalue(param[2..param.len()].clone())
+                    if parsed < 0 {
+                        malformed = true
+                    } else {
+                        q = parsed
+                    }
+                }
+                i += 1
+            }
+            let refused = malformed || q == 0
+            let positive = !malformed && q > 0
+            if spec > best_spec {
+                best_spec = spec
+                best_refused = refused
+                best_positive = positive
+            } else if spec == best_spec {
+                if refused {
+                    best_refused = true
+                }
+                if positive {
+                    best_positive = true
+                }
+            }
         }
     }
-    false
+    best_spec >= 0 && best_positive && !best_refused
 }
 
 // Origin validation (DNS-rebinding defence, spec MUST): absent
@@ -793,12 +979,19 @@ fn loopback_origin(origin: str) -> bool {
 }
 
 fn origin_allowed(origin: str) -> bool needs { std.sys.Env } {
+    // A present-but-empty Origin is never allowed; in particular a
+    // blank allowlist entry (", ," / trailing comma / unset env)
+    // must not match it.
+    if origin.len() == 0 {
+        return false
+    }
     if loopback_origin(origin.clone()) {
         return true
     }
     let allowed = std.sys.Env.var("MAILBOX_BLOOD_ALLOWED_ORIGINS") ?? ""
     for entry in allowed.split(",") {
-        if entry.trim() == origin {
+        let trimmed = entry.trim().clone()
+        if trimmed.len() > 0 && trimmed == origin {
             return true
         }
     }
@@ -824,35 +1017,56 @@ fn require_session() -> bool needs { std.sys.Env } {
 }
 
 // Shared /mcp gate. .Some(response) = refuse with it; .None = proceed.
+// kind: 0 = POST, 1 = GET, 2 = DELETE. Only GET carries the SSE
+// Accept requirement; DELETE terminates a session and must not
+// inherit it (a JSON-only or absent Accept still terminates).
 // Order: auth 401, Origin 403, protocol-version header 400, session
 // (unknown/terminated 404; missing 400 only in strict mode -- the
 // default keeps legacy stateless CLI/daemon clients working, see
-// COMPAT.md), negotiated-version mismatch 400, Accept 406,
-// Content-Type 415 (POST only). An absent MCP-Protocol-Version
-// header is assumed 2025-03-26 per spec and allowed.
-fn mcp_gate(req: http.Request, is_initialize: bool, is_post: bool)
+// COMPAT.md), negotiated-version mismatch 400, Accept 406 (POST
+// JSON / GET SSE), Content-Type 415 (POST only). Singleton headers
+// (Authorization, Origin, MCP-Protocol-Version, Mcp-Session-Id,
+// Content-Type) duplicated or non-UTF-8 fail closed; repeated
+// Accept fields combine. An absent MCP-Protocol-Version header is
+// assumed 2025-03-26 per spec and allowed.
+fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64)
     -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Env }
 {
-    let cors = cors_headers(req.header("Origin"))
-    if (req.bearer() ?? "") != token() {
+    let auth_h = header_values(req, "Authorization")
+    let origin_h = header_values(req, "Origin")
+    let origin = single_header(origin_h)
+    let cors = cors_headers(origin.clone())
+    if (auth_h.present && single_header(auth_h) is .None)
+        || (req.bearer() ?? "") != token()
+    {
         let h = "WWW-Authenticate: Bearer\r\n"
         h.push(cors)
         return .Some(json_response_h(401, "{\"error\":\"unauthorized\"}", h))
     }
-    if req.header("Origin") is .Some(origin) {
-        if !origin_allowed(origin) {
+    if origin_h.present {
+        let value = origin ?? return .Some(json_response(403, "{\"error\":\"origin not allowed\"}"))
+        if !origin_allowed(value) {
             return .Some(json_response(403, "{\"error\":\"origin not allowed\"}"))
         }
     }
-    let proto = req.header("MCP-Protocol-Version")
+    let proto_h = header_values(req, "MCP-Protocol-Version")
+    let proto = single_header(proto_h)
+    if proto_h.present && proto is .None {
+        return .Some(json_response_h(400, "{\"error\":\"duplicate or malformed MCP-Protocol-Version\"}", cors))
+    }
     if proto is .Some(v) {
         if !supported_version(v.clone()) {
             return .Some(json_response_h(400, "{\"error\":\"unsupported MCP-Protocol-Version\"}", cors))
         }
     }
+    let session_h = header_values(req, "Mcp-Session-Id")
+    let session = single_header(session_h)
+    if session_h.present && session is .None {
+        return .Some(json_response_h(400, "{\"error\":\"duplicate or malformed Mcp-Session-Id\"}", cors))
+    }
     if !is_initialize {
-        if req.header("Mcp-Session-Id") is .Some(sid) {
+        if session is .Some(sid) {
             let negotiated = session_lookup(sid) ?? return .Some(json_response_h(404, "{\"error\":\"unknown or terminated session; re-initialize\"}", cors))
             if proto is .Some(v) {
                 if v != negotiated {
@@ -863,23 +1077,26 @@ fn mcp_gate(req: http.Request, is_initialize: bool, is_post: bool)
             return .Some(json_response_h(400, "{\"error\":\"Mcp-Session-Id header required\"}", cors))
         }
     }
-    if is_post {
-        if !accept_allows(req.header("Accept"), "application/json") {
+    if kind == 0 {
+        if !accept_allows(header_values(req, "Accept"), "application/json") {
             return .Some(json_response_h(406, "{\"error\":\"Accept must allow application/json\"}", cors))
         }
-        if req.header("Content-Type") is .Some(ct) {
+        let ct_h = header_values(req, "Content-Type")
+        if ct_h.present {
+            let ct = single_header(ct_h) ?? return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors))
             let media = lower_ascii(ct.split(";")[0].trim().clone())
             if media != "application/json" {
                 return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors))
             }
         }
-    } else if !accept_allows(req.header("Accept"), "text/event-stream") {
+    } else if kind == 1 {
         // GET /mcp: the client must accept SSE; we then answer 405
-        // (no server-initiated MCP stream). DELETE carries no Accept
-        // requirement in practice, but a present header that refuses
-        // everything is still a client error worth naming.
-        return .Some(json_response_h(406, "{\"error\":\"Accept must allow text/event-stream\"}", cors))
+        // (no server-initiated MCP stream).
+        if !accept_allows(header_values(req, "Accept"), "text/event-stream") {
+            return .Some(json_response_h(406, "{\"error\":\"Accept must allow text/event-stream\"}", cors))
+        }
     }
+    // kind == 2 (DELETE): no Accept / Content-Type requirement.
     .None
 }
 
@@ -1000,10 +1217,10 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
             0 => http.Outcome.Reply(json_response(200, "{\"status\":\"ok\",\"service\":\"mailbox-blood\"}"))
             1 => {
                 let is_init = body_is_initialize(req.body_bytes())
-                if mcp_gate(req, is_init, true) is .Some(refusal) {
+                if mcp_gate(req, is_init, 0) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
-                let cors = cors_headers(req.header("Origin"))
+                let cors = cors_headers(single_header(header_values(req, "Origin")))
                 let (out, init_version) = process_body(req.body_bytes())
                 if out is .Some(body) {
                     if init_version is .Some(version) {
@@ -1027,7 +1244,10 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
                 http.Outcome.Reply(resp)
             }
             2 => {
-                if (req.bearer() ?? "") != token() {
+                let auth_h = header_values(req, "Authorization")
+                if (auth_h.present && single_header(auth_h) is .None)
+                    || (req.bearer() ?? "") != token()
+                {
                     return http.Outcome.Reply(json_response(401, "{\"error\":\"unauthorized\"}"))
                 }
                 let (present, valid, recipient) = query_recipient(req)
@@ -1053,20 +1273,20 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
                 // GET /mcp: no server-initiated MCP SSE stream here
                 // (live mailbox events are on the non-MCP /events);
                 // 405 is the spec-sanctioned answer.
-                if mcp_gate(req, false, false) is .Some(refusal) {
+                if mcp_gate(req, false, 1) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
-                let h = cors_headers(req.header("Origin"))
+                let h = cors_headers(single_header(header_values(req, "Origin")))
                 h.push("Allow: POST, DELETE\r\n")
                 http.Outcome.Reply(json_response_h(405, "{\"error\":\"no server-initiated SSE stream on /mcp\"}", h))
             }
             4 => {
                 // DELETE /mcp: explicit session termination.
-                if mcp_gate(req, false, false) is .Some(refusal) {
+                if mcp_gate(req, false, 2) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
-                let cors = cors_headers(req.header("Origin"))
-                let sid = req.header("Mcp-Session-Id") ?? return http.Outcome.Reply(json_response_h(400, "{\"error\":\"Mcp-Session-Id header required\"}", cors))
+                let cors = cors_headers(single_header(header_values(req, "Origin")))
+                let sid = single_header(header_values(req, "Mcp-Session-Id")) ?? return http.Outcome.Reply(json_response_h(400, "{\"error\":\"Mcp-Session-Id header required\"}", cors))
                 let record = "-"
                 record.push(sid)
                 if !session_append(record) {
@@ -1078,12 +1298,15 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
             }
             5 => {
                 // CORS preflight for browser MCP clients; no auth.
-                if req.header("Origin") is .Some(origin) {
+                // Duplicate / non-UTF-8 / empty Origin fails closed.
+                let origin_h = header_values(req, "Origin")
+                if origin_h.present {
+                    let origin = single_header(origin_h) ?? return http.Outcome.Reply(json_response(403, "{\"error\":\"origin not allowed\"}"))
                     if !origin_allowed(origin) {
                         return http.Outcome.Reply(json_response(403, "{\"error\":\"origin not allowed\"}"))
                     }
                 }
-                let h = cors_headers(req.header("Origin"))
+                let h = cors_headers(single_header(header_values(req, "Origin")))
                 h.push("Access-Control-Allow-Methods: POST, GET, DELETE, OPTIONS\r\n")
                 h.push("Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\n")
                 h.push("Access-Control-Max-Age: 600\r\n")

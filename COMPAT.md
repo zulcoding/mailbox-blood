@@ -34,8 +34,10 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   header differs from the negotiated version gets **400**.
   `initialize` carrying a stale session id issues a fresh one.
   Sessions are file-backed (`<data>.sessions`, append-only
-  `+id version` / `-id` records) and survive restart; there is no
-  expiry or pruning yet, so the file grows unboundedly.
+  `+id version` / `-id` records) and survive restart (probe +
+  regression restart sections: session usable after restart,
+  terminated session still 404 after a second restart); there is
+  no expiry or pruning yet, so the file grows unboundedly.
 - **Missing session id**: by default a request without
   `Mcp-Session-Id` is still served (legacy stateless CLI/daemon
   behaviour, and what `smoke_bench.py`/`regression.py` use).
@@ -50,24 +52,41 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   server notifications/requests. A GET whose `Accept` refuses
   `text/event-stream` gets 406 first.
 - **DELETE /mcp**: terminates the session (**204**); reuse or
-  re-DELETE gets 404; no session id gets 400.
+  re-DELETE gets 404; no session id gets 400. DELETE carries no
+  Accept requirement (JSON-only, combined, absent, and even
+  refuse-everything Accept all terminate); only GET carries the
+  SSE Accept check.
 - **`MCP-Protocol-Version` header**: unsupported value → **400**;
   absent → assumed 2025-03-26 per spec and allowed.
-- **Accept**: POST must allow `application/json` (exact, `*/*`,
-  `application/*`; `q=0` does not count) else **406** — POST
-  responses are JSON only, never an SSE stream, so
-  `Accept: text/event-stream` alone is refused rather than answered
-  with JSON the client said it cannot take. Absent Accept is
-  allowed for legacy clients. Non-JSON `Content-Type` on POST →
-  **415** (`application/json; charset=...` is fine).
+- **Accept**: POST must allow `application/json`, GET must allow
+  `text/event-stream`, else **406** — POST responses are JSON
+  only, never an SSE stream, so `Accept: text/event-stream` alone
+  is refused rather than answered with JSON the client said it
+  cannot take. The most specific matching media range decides
+  (exact > `type/*` > `*/*`): `application/json;q=0, */*;q=1`
+  refuses JSON and `application/json;q=0.5, */*;q=0` allows it, in
+  either order; repeated Accept fields combine into one list;
+  contradictory same-specificity ranges, malformed `q`, empty, and
+  non-UTF-8 Accept fail closed (406). Absent Accept is allowed for
+  legacy clients. Non-JSON `Content-Type` on POST → **415**
+  (`application/json; charset=...` is fine).
 - **Origin** (DNS-rebinding defence): absent Origin (non-browser
   client) allowed; present Origin must be loopback
   (`127.0.0.1`/`localhost`/`[::1]`, any port, http/https) or an
-  exact `MAILBOX_BLOOD_ALLOWED_ORIGINS` entry, else **403**
-  (including `Origin: null`). Allowed origins get CORS echo +
-  `Access-Control-Expose-Headers: Mcp-Session-Id,
-  MCP-Protocol-Version`, and `OPTIONS /mcp` preflight answers 204
-  with the MCP headers allowed. Behind a TLS-terminating proxy the
+  exact non-blank `MAILBOX_BLOOD_ALLOWED_ORIGINS` entry, else
+  **403** (including `Origin: null`, empty Origin — blank
+  allowlist entries never match it — duplicate Origin in any
+  combination, and non-UTF-8 Origin; the raw header block is
+  parsed because the library lookup returns only the first field
+  and reads non-UTF-8 as absent). The same duplicate/non-UTF-8
+  fail-closed rule applies to the singleton `Authorization`
+  (401), `MCP-Protocol-Version` (400), `Mcp-Session-Id` (400),
+  and `Content-Type` (415) headers. Allowed origins get CORS echo
+  + `Access-Control-Expose-Headers: Mcp-Session-Id,
+  MCP-Protocol-Version` + `Vary: Origin` — asserted on the
+  initialize response that issues the session, not just later
+  calls — and `OPTIONS /mcp` preflight answers 204 with the full
+  required method/header sets. Behind a TLS-terminating proxy the
   real browser origin must be allowlisted explicitly.
 - **Auth**: one static Bearer token; 401 carries
   `WWW-Authenticate: Bearer`. No OAuth 2.1 / protected-resource
@@ -129,9 +148,21 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
 blood check && blood build --release --opt 3 -o mailbox-blood
 python3 compat_probe.py ./mailbox-blood     # spawns dummy loopback
                                             # instances, default+strict
+                                            # + identity + restart
 python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
+
+Binary mode is **157 checks** at this head (76 default + 76 strict
++ 1 occupied-port identity + 4 restart persistence; the probe
+prints its own exact count, `RESULT ALL PASS (157 checks)`).
+Spawned instances use free loopback ports with an own-instance
+identity check (child alive after settle + initialize recorded in
+the instance's own `.sessions` file; an occupied port retries on
+a new port without touching the occupier), and inherited
+`MAILBOX_BLOOD_REQUIRE_SESSION` / `MAILBOX_BLOOD_ALLOWED_ORIGINS`
+are cleared with the mode set explicitly per child. URL mode runs
+the 76 default-mode checks only.
 
 ## What a real-client proof would take (Rizky gate)
 

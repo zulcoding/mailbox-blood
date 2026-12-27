@@ -50,9 +50,9 @@ jobs:
           sleep 1
           python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
           kill "$(cat /tmp/mb.pid)"
-      - name: Regression (torn tail, ack spacing, SSE decode, -32603, compat)
+      - name: Regression (torn tail, ack spacing, SSE decode, -32603, compat, PR2 headers)
         run: python3 regression.py ./mailbox-blood
-      - name: MCP compat probe (simulator, dummy loopback; not a real client)
+      - name: MCP compat probe 157 checks (simulator, dummy loopback; not a real client)
         run: python3 compat_probe.py ./mailbox-blood
       - name: Required files + pins
         run: |

@@ -7,8 +7,8 @@ this never touches it. Head-to-head numbers: [COMPARE.md](COMPARE.md).
 CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
-`blood check`, release build, seeded smoke/bench, restart persist-check
-and `regression.py`. Performance numbers below are Oracle arm64.
+`blood check`, release build, seeded smoke/bench, restart persist-check,
+`regression.py` (52 checks) and `compat_probe.py` (157 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -74,12 +74,19 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   2025-03-26. Missing session id is served by default (legacy
   stateless CLI/daemon); `MAILBOX_BLOOD_REQUIRE_SESSION=1` → `400`
 - `notifications/initialized` → `202` (session validated first)
-- `Accept` on POST must allow `application/json` else `406`
-  (POST replies are JSON, never SSE); non-JSON `Content-Type` →
-  `415`; absent Accept allowed for legacy clients
+- `Accept` on POST must allow `application/json` (GET:
+  `text/event-stream`) else `406` (POST replies are JSON, never
+  SSE); most specific media range wins (`application/json;q=0,
+  */*;q=1` → 406 either order), repeated Accept fields combine,
+  malformed/empty/non-UTF-8 Accept fails closed; DELETE has no
+  Accept requirement; non-JSON `Content-Type` → `415`; absent
+  Accept allowed for legacy clients
 - `Origin`: absent allowed; present must be loopback or an exact
-  `MAILBOX_BLOOD_ALLOWED_ORIGINS` entry else `403`, with CORS
-  echo/expose + preflight for allowed browser origins
+  non-blank `MAILBOX_BLOOD_ALLOWED_ORIGINS` entry else `403`
+  (empty/duplicate/non-UTF-8 Origin included; same fail-closed
+  rule for duplicate/non-UTF-8 `Authorization`,
+  `MCP-Protocol-Version`, `Mcp-Session-Id`, `Content-Type`), with
+  CORS echo/expose + preflight for allowed browser origins
 - 401 carries `WWW-Authenticate: Bearer`; no OAuth yet. Sessions
   are file-backed (`<data>.sessions`), survive restart, no expiry
 
@@ -137,11 +144,16 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` covers torn-tail rejection (ASCII and mid-UTF-8),
-missing-newline repair, ack-spacing id allocation, outer-whitespace
-records, SSE recipient decoding (value and key)/absent-vs-empty/bare/
-duplicate, and storage read failure plus write failure (append path)
-`-32603`.
+`regression.py` (52 checks) covers torn-tail rejection (ASCII and
+mid-UTF-8), missing-newline repair, ack-spacing id allocation,
+outer-whitespace records, SSE recipient decoding (value and
+key)/absent-vs-empty/bare/duplicate, storage read failure plus write
+failure (append path) `-32603`, and the PR #2 header matrix (DELETE
+Accept, Accept specificity/repeated fields, duplicate/non-UTF-8
+Origin + protocol, blank allowlist, session/tombstone restart
+persistence). `compat_probe.py` binary mode is 157 checks (76
+default + 76 strict + 1 occupied-port identity + 4 restart); both
+scripts print their exact count.
 
 ## Bench 2026-12-27, measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)
