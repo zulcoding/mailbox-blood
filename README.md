@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (107 checks) and `compat_probe.py` (306 checks). Performance numbers below are Oracle arm64.
+`regression.py` (116 checks) and `compat_probe.py` (313 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -166,7 +166,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (107 checks) covers torn-tail rejection (ASCII and
+`regression.py` (116 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
@@ -182,14 +182,22 @@ protocol mismatch, KeyboardInterrupt startup cleanup, batch
 store-failure per-request ids + all-notification 202 without
 execution, lifecycle-inconsistent history fail-closed, exact
 initialize replies, canonical raw Host authority, SIGINT before
-Popen returns, independent assertion floor; CI runs both suites
+Popen returns, near-linear whole-history session validation
+(keyed lifecycle index; 8,000-terminated + live scaling
+regression), opaque `Origin: null` rejected before the allowlist,
+exact initialize status/id-JSON-type/media-type on the current
+response body (fixture initializations included), exactly-empty
+notification 202 body, tool `isError` exactly false, SIGINT
+self-tests under background (SIG_IGN-inheriting) execution,
+independent assertion floor; CI runs both suites
 under `pipefail` so a failed test process cannot pass via `tee`).
-`compat_probe.py` binary mode is 306 checks (120 default + 120
-strict + 7 harness + 6 occupied-port identity incl. delayed child,
+`compat_probe.py` binary mode is 313 checks (120 default + 120
+strict + 10 harness + 6 occupied-port identity incl. delayed child,
 token-bound replacement, KeyboardInterrupt startup and SIGINT
 before Popen returns + 8 restart
-(shared issued-id history incl. startup ids) + 21 session-store
-failure/corruption/inconsistent-history/batch + 23 URL-mode
+(shared issued-id history incl. startup ids) + 22 session-store
+failure/corruption/inconsistent-history/batch + 3 opaque-Origin
+allowlist-override + 23 URL-mode
 validation/token/replacement (structured observed-401 proof,
 original fixtures cleaned on every handoff path)
 + 1 independent assertion floor); both scripts print their exact

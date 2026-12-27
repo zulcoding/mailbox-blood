@@ -754,17 +754,6 @@ fn valid_session_id(id: str) -> bool {
     true
 }
 
-fn id_list_contains(ids: Vec<str>, needle: str) -> bool {
-    let i: u64 = 0
-    while i < ids.len() {
-        if ids[i] == needle {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
 // Lookup over the WHOLE persisted history: (0, "") = id never
 // issued, (1, version) = live session, (2, "") = the store
 // itself is unavailable/corrupt, (3, "") = issued and terminated.
@@ -788,8 +777,13 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
         return (0, "")
     }
     let text = try { std.sys.Fs.read_text(sessions_path())? } catch { _ => return (2, "") }
-    let created: Vec<str> = []
-    let terminated: Vec<str> = []
+    // Keyed lifecycle index (id -> 1 live / 3 terminated): the
+    // whole history is still validated on every lookup, but each
+    // record is one hash-map probe, so validation is near-linear
+    // in history size instead of quadratic vector scans cloning
+    // growing id lists per record (R6: 8,000 terminated sessions
+    // stalled every request, healthz included, for ~8.7 s).
+    let states = std.Map.new<str, u64>()
     let found = ""
     let live = false
     for raw_line in text.lines() {
@@ -804,12 +798,10 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
             {
                 return (2, "")
             }
-            if id_list_contains(created.clone(), parts[0].clone())
-                || id_list_contains(terminated.clone(), parts[0].clone())
-            {
+            if states.contains(parts[0].clone()) {
                 return (2, "")
             }
-            created.push(parts[0].clone())
+            states.insert(parts[0].clone(), 1)
             if parts[0] == id {
                 found = parts[1].clone()
                 live = true
@@ -819,12 +811,10 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
             if !valid_session_id(dead.clone()) {
                 return (2, "")
             }
-            if !id_list_contains(created.clone(), dead.clone())
-                || id_list_contains(terminated.clone(), dead.clone())
-            {
+            if (states.lookup(dead.clone()) ?? 0) != 1 {
                 return (2, "")
             }
-            terminated.push(dead.clone())
+            states.insert(dead.clone(), 3)
             if dead == id {
                 found = ""
                 live = false
@@ -835,7 +825,7 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
     }
     if live {
         (1, found)
-    } else if id_list_contains(terminated, id) {
+    } else if (states.lookup(id) ?? 0) == 3 {
         (3, "")
     } else {
         (0, "")
@@ -1391,8 +1381,11 @@ fn loopback_origin(origin: str) -> bool {
 fn origin_allowed(origin: str) -> bool needs { std.sys.Env } {
     // A present-but-empty Origin is never allowed; in particular a
     // blank allowlist entry (", ," / trailing comma / unset env)
-    // must not match it.
-    if origin.len() == 0 {
+    // must not match it. The opaque serialized origin "null"
+    // (sandboxed frames, file:, redirects) identifies no single
+    // trusted origin, so it is rejected BEFORE the allowlist
+    // lookup: an operator entry "null" must not override that.
+    if origin.len() == 0 || origin == "null" {
         return false
     }
     if loopback_origin(origin.clone()) {

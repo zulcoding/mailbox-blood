@@ -71,7 +71,7 @@ CHECKS = [0]
 # run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
 # exact RESULT line). Update deliberately when adding checks.
 EXPECTED_PROBE_CHECKS = 120
-EXPECTED_TOTAL_CHECKS = 306
+EXPECTED_TOTAL_CHECKS = 313
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -154,11 +154,46 @@ def negotiated_version(requested):
         "2025-06-18", "2025-03-26", "2024-11-05") else "2025-06-18"
 
 
+def json_id_equal(actual, expected):
+    """JSON-RPC id equality with exact JSON type: Python True == 1,
+    so a boolean response id must not satisfy an integer request
+    id (and 1.0 must not satisfy 1)."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected
+    return type(actual) is type(expected) and actual == expected
+
+
+def json_media_ok(headers):
+    """Singleton application/json response media type (parameters
+    allowed). A nonempty JSON body advertised as text/plain is a
+    representation a real client may reject; bodyless 202/204
+    responses are asserted separately and never pass through here."""
+    if headers.count("content-type") != 1:
+        return False
+    media = headers.get("content-type", "").split(";")[0].strip().lower()
+    return media == "application/json"
+
+
+def tool_result_ok(resp, rid=1):
+    """Successful MCP tool call: correlated id, result object, and
+    isError exactly False (absent/true both fail: a client
+    honouring tool-error semantics would see failure)."""
+    if not isinstance(resp, dict):
+        return False
+    result = resp.get("result")
+    return (resp.get("jsonrpc") == "2.0"
+            and json_id_equal(resp.get("id"), rid)
+            and "error" not in resp
+            and isinstance(result, dict)
+            and result.get("isError") is False)
+
+
 def initialize_reply_ok(status, headers, resp, rid, negotiated,
                         before=None):
     """Exact successful-initialize assertion: status, JSON-RPC
-    correlation id, negotiated version in BOTH body and singleton
-    protocol header, singleton well-formed session id, fresh
+    correlation id (exact JSON type), negotiated version in BOTH
+    body and singleton protocol header, singleton well-formed
+    session id, singleton application/json media type, fresh
     against `before` when given. A wrong id/version/header must
     fail here, not slip past a subject-only check."""
     if status != 200 or not isinstance(resp, dict):
@@ -167,8 +202,10 @@ def initialize_reply_ok(status, headers, resp, rid, negotiated,
     if not isinstance(result, dict):
         return False
     sid = headers.get("mcp-session-id", "")
-    return (resp.get("jsonrpc") == "2.0" and resp.get("id") == rid
+    return (resp.get("jsonrpc") == "2.0"
+            and json_id_equal(resp.get("id"), rid)
             and "error" not in resp
+            and json_media_ok(headers)
             and result.get("protocolVersion") == negotiated
             and headers.count("mcp-protocol-version") == 1
             and headers.get("mcp-protocol-version") == negotiated
@@ -406,23 +443,31 @@ def probe(cli, strict=False):
     status, h4, resp = cli.rpc("initialize", {"capabilities": {}},
                                rid="init-no-version")
     check(f"[{tag}] initialize without protocolVersion -32602, no session",
-          resp.get("error", {}).get("code") == -32602
-          and resp.get("id") == "init-no-version"
-          and resp.get("jsonrpc") == "2.0" and no_issuance_ok(h4),
+          status == 200
+          and resp.get("error", {}).get("code") == -32602
+          and json_id_equal(resp.get("id"), "init-no-version")
+          and resp.get("jsonrpc") == "2.0" and no_issuance_ok(h4)
+          and json_media_ok(h4),
           json.dumps(resp)[:140])
     status, h4, resp = cli.rpc("initialize", {"protocolVersion": 20250618},
                                rid=77)
     check(f"[{tag}] initialize protocolVersion non-string -32602, "
           "no session issued",
-          resp.get("error", {}).get("code") == -32602
-          and resp.get("id") == 77 and resp.get("jsonrpc") == "2.0"
-          and no_issuance_ok(h4), json.dumps(resp)[:140])
+          status == 200
+          and resp.get("error", {}).get("code") == -32602
+          and json_id_equal(resp.get("id"), 77)
+          and resp.get("jsonrpc") == "2.0"
+          and no_issuance_ok(h4) and json_media_ok(h4),
+          json.dumps(resp)[:140])
 
     # --- session lifecycle ---
-    status, _, resp = cli.rpc("notifications/initialized", omit_id=True,
-                              headers=session_headers(sid))
-    check(f"[{tag}] notifications/initialized with session 202",
-          status == 202 and resp is None, str(status))
+    status, _, data = cli.call(
+        "POST", body={"jsonrpc": "2.0",
+                      "method": "notifications/initialized"},
+        headers=session_headers(sid))
+    check(f"[{tag}] notifications/initialized with session 202, "
+          "exactly empty body",
+          status == 202 and data == "", f"{status} {data[:40]!r}")
     status, _, resp = cli.rpc("tools/list", headers=session_headers(sid))
     names = [t["name"] for t in resp["result"]["tools"]]
     check(f"[{tag}] tools/list with session + protocol header",
@@ -443,8 +488,8 @@ def probe(cli, strict=False):
               if m.get("id") == posted.get("id")]
     check(f"[{tag}] tools/call post with session: exact sender/"
           "recipient/subject/body/id, confirmed in bob inbox",
-          status == 200 and resp.get("id") == 1
-          and resp.get("jsonrpc") == "2.0"
+          status == 200 and tool_result_ok(resp)
+          and status_r == 200 and tool_result_ok(resp_r)
           and set(posted) == {"id", "sender", "recipient", "subject",
                               "body", "acked"}
           and isinstance(posted["id"], int)
@@ -453,7 +498,7 @@ def probe(cli, strict=False):
           and posted["recipient"] == "bob"
           and posted["subject"] == f"compat-{tag}"
           and posted["body"] == "b" and posted["acked"] is False
-          and status_r == 200 and len(in_bob) == 1
+          and len(in_bob) == 1
           and in_bob[0] == posted,
           json.dumps(posted))
 
@@ -1243,6 +1288,14 @@ def identity_probe(binary):
             return proc
 
         subprocess.Popen = interrupting_popen
+        # A background shell launch inherits SIGINT as SIG_IGN and
+        # Python preserves it, so install the default interrupt
+        # handler (and unblock) for the injection, restoring the
+        # inherited disposition/mask afterwards either way.
+        prev_handler = signal.signal(signal.SIGINT,
+                                     signal.default_int_handler)
+        prev_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK,
+                                           {signal.SIGINT})
         try:
             Spawned(binary, strict=False)
             interrupted2 = False
@@ -1250,6 +1303,8 @@ def identity_probe(binary):
             interrupted2 = True
         finally:
             subprocess.Popen = real_popen
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+            signal.signal(signal.SIGINT, prev_handler)
         check("[identity] SIGINT before Popen returns kills child, "
               "unregisters (no orphan)",
               interrupted2 and "proc" in captured2
@@ -1277,11 +1332,12 @@ def persistence_probe(binary):
               "+ exact initialize reply",
               initialize_reply_ok(status, h, resp, 1, "2025-06-18",
                                   before), sid)
-        _, _, resp = cli.rpc("tools/call", {
+        post_status, _, resp = cli.rpc("tools/call", {
             "name": "post_message",
             "arguments": {"sender": "probe", "recipient": "bob",
                           "subject": "persist-restart", "body": "b"}},
             headers=session_headers(sid))
+        assert post_status == 200 and tool_result_ok(resp), resp
         posted = json.loads(resp["result"]["content"][0]["text"])
         history_before = set(issued)
         srv.restart()
@@ -1302,7 +1358,8 @@ def persistence_probe(binary):
         inbox = json.loads(resp["result"]["content"][0]["text"])
         check("[restart] message survives restart: exact record "
               "in bob inbox",
-              posted.get("sender") == "probe"
+              status == 200 and tool_result_ok(resp)
+              and posted.get("sender") == "probe"
               and posted.get("recipient") == "bob"
               and posted.get("subject") == "persist-restart"
               and posted.get("body") == "b"
@@ -1344,8 +1401,12 @@ def store_failure_probe(binary):
     srv = Spawned(binary, strict=False)
     try:
         cli = Client(srv.port, srv.token, issued=srv.issued_ids)
-        _, h, _ = cli.initialize("2025-06-18")
+        before = set(srv.issued_ids)
+        status, h, resp = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
+        check("[store] fixture initialize exact reply + fresh id",
+              initialize_reply_ok(status, h, resp, 1, "2025-06-18",
+                                  before), sid)
         sessions = srv.data + ".sessions"
         with open(sessions, "rb") as f:
             saved = f.read()
@@ -1436,7 +1497,8 @@ def store_failure_probe(binary):
         ghost = json.loads(resp["result"]["content"][0]["text"])
         check("[store] batch healthy after recovery (ids correlated); "
               "broken-store notification post never executed",
-              status == 200 and isinstance(batch, list)
+              status == 200 and tool_result_ok(resp)
+              and isinstance(batch, list)
               and [r.get("id") for r in batch] == ["r5-1", 42]
               and all("result" in r for r in batch)
               and ghost["messages"] == [],
@@ -1472,10 +1534,12 @@ def store_failure_probe(binary):
               status == 404, str(status))
         # Shortened creation record: unknown-looking, but corrupt.
         before = set(srv.issued_ids)
-        _, h, _ = cli.initialize("2025-06-18")
+        status, h, resp = cli.initialize("2025-06-18")
         sid2 = h.get("mcp-session-id", "")
-        check("[store] fresh session for creation-corruption fixture",
-              valid_sid(sid2) and sid2 not in before, sid2)
+        check("[store] fresh session for creation-corruption fixture "
+              "+ exact initialize reply",
+              initialize_reply_ok(status, h, resp, 1, "2025-06-18",
+                                  before), sid2)
         with open(sessions, "rb") as f:
             created = f.read()
         short = created.replace(
@@ -1793,6 +1857,48 @@ def url_mode_probe(binary, expected_checks):
         if srv is not None:
             srv.stop()
 
+def origin_null_probe(binary):
+    """Opaque Origin "null" must be rejected even when the
+    operator allowlist literally contains "null": it identifies
+    no single trusted origin (sandboxed frames/file:/redirects),
+    so the rejection precedes the allowlist lookup. The real
+    allowlist entry beside it still works, proving the config
+    was active."""
+    srv = Spawned(binary, strict=False, extra_env={
+        "MAILBOX_BLOOD_ALLOWED_ORIGINS": "null, https://dummy.example"})
+    try:
+        cli = Client(srv.port, srv.token, issued=srv.issued_ids)
+        with open(srv.data + ".sessions", "rb") as f:
+            before = f.read()
+        status, h, _ = cli.call("OPTIONS", headers={
+            "Origin": "null",
+            "Access-Control-Request-Method": "POST"}, token=None)
+        check("[origin] preflight Origin null 403 despite allowlist "
+              "entry 'null', no CORS echo",
+              status == 403
+              and h.count("access-control-allow-origin") == 0,
+              f"{status} {h.get('access-control-allow-origin')}")
+        status, h, _ = cli.initialize(
+            "2025-06-18", headers={"Origin": "null"})
+        with open(srv.data + ".sessions", "rb") as f:
+            after = f.read()
+        check("[origin] authenticated initialize Origin null 403, "
+              "none issued, sessions unchanged",
+              status == 403 and no_issuance_ok(h)
+              and h.count("access-control-allow-origin") == 0
+              and after == before, str(status))
+        status, h, _ = cli.call("OPTIONS", headers={
+            "Origin": "https://dummy.example",
+            "Access-Control-Request-Method": "POST"}, token=None)
+        check("[origin] real allowlist entry beside 'null' still "
+              "preflights 204 + echo",
+              status == 204
+              and h.get("access-control-allow-origin")
+              == "https://dummy.example", str(status))
+    finally:
+        srv.stop()
+
+
 def harness_probe():
     """Assertion-harness self-tests: repeated response fields and
     case-folded method names must NOT satisfy the assertions."""
@@ -1811,6 +1917,29 @@ def harness_probe():
     check("[harness] duplicate ACAO fails equality assertion",
           dup_acao.get("access-control-allow-origin")
           != "http://127.0.0.1:9999")
+    check("[harness] boolean response id fails exact id assertion",
+          json_id_equal(1, 1) and json_id_equal("a", "a")
+          and not json_id_equal(True, 1)
+          and not json_id_equal(1.0, 1)
+          and not json_id_equal(1, "1"))
+    check("[harness] text/plain + duplicate JSON media type fail "
+          "media assertion",
+          json_media_ok(Headers([("Content-Type",
+                                  "application/json")]))
+          and json_media_ok(Headers([("Content-Type",
+                                      "application/json; charset=utf-8")]))
+          and not json_media_ok(Headers([("Content-Type",
+                                          "text/plain")]))
+          and not json_media_ok(Headers(
+              [("Content-Type", "application/json"),
+               ("Content-Type", "application/json")])))
+    check("[harness] tool isError true/absent fails tool assertion",
+          tool_result_ok({"jsonrpc": "2.0", "id": 1,
+                          "result": {"isError": False}})
+          and not tool_result_ok({"jsonrpc": "2.0", "id": 1,
+                                  "result": {"isError": True}})
+          and not tool_result_ok({"jsonrpc": "2.0", "id": 1,
+                                  "result": {}}))
     check("[harness] incomplete session id 'mb-' is invalid",
           not valid_sid("mb-") and valid_sid("mb-" + "a" * 32))
     exact_401 = json.dumps({"expect_unauthorized": True,
@@ -1923,6 +2052,7 @@ def main():
         identity_probe(target)
         persistence_probe(target)
         store_failure_probe(target)
+        origin_null_probe(target)
         # Independent floor, not the count this run happened to
         # produce: a removed shared assertion fails here.
         url_mode_probe(target, EXPECTED_PROBE_CHECKS)

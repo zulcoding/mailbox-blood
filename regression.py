@@ -65,6 +65,18 @@ Spawns disposable instances on loopback ports with crafted data files
      session, no issuance on rejection); raw fixtures send the
      canonical Host authority; SIGINT delivered before Popen
      returns cannot orphan the child.
+ 17. Astra/Sol PR#2 R6: whole-history session validation is
+     near-linear (keyed lifecycle index; 8,000 terminated + live
+     history ping/healthz/initialize scaling regression); opaque
+     Origin "null" is rejected before the allowlist (an allowlist
+     entry "null" cannot override it, preflight + authenticated
+     initialize); initialize assertions are exact on status, id
+     JSON type (bool != int), response media type, and current
+     (never stale) response body, fixture initializations
+     included; notification 202 body is exactly empty; tool
+     results require isError exactly False; SIGINT self-tests
+     install/restore a known handler+mask so background
+     (SIG_IGN-inheriting) runs pass too.
 """
 import atexit
 import http.client
@@ -87,7 +99,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 107
+EXPECTED_CHECKS = 116
 
 
 def free_port():
@@ -211,11 +223,30 @@ def valid_sid(sid):
     return isinstance(sid, str) and _SID_RE.fullmatch(sid) is not None
 
 
+def json_id_equal(actual, expected):
+    """JSON-RPC id equality with exact JSON type: Python True == 1,
+    so a boolean response id must not satisfy an integer request
+    id (and 1.0 must not satisfy 1)."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected
+    return type(actual) is type(expected) and actual == expected
+
+
+def json_media_ok(headers):
+    """Singleton application/json response media type (parameters
+    allowed); bodyless 202/204 responses never pass through here."""
+    if headers.count("content-type") != 1:
+        return False
+    media = headers.get("content-type", "").split(";")[0].strip().lower()
+    return media == "application/json"
+
+
 def initialize_reply_ok(status, headers, data, rid, negotiated,
                         before=None):
-    """Exact successful-initialize assertion: correlation id,
-    negotiated version in body AND singleton protocol header,
-    singleton well-formed session id, fresh vs `before`."""
+    """Exact successful-initialize assertion: correlation id
+    (exact JSON type), negotiated version in body AND singleton
+    protocol header, singleton well-formed session id, singleton
+    application/json media type, fresh vs `before`."""
     try:
         resp = json.loads(data)
     except ValueError:
@@ -226,8 +257,10 @@ def initialize_reply_ok(status, headers, data, rid, negotiated,
     if not isinstance(result, dict):
         return False
     sid = headers.get("mcp-session-id", "")
-    return (resp.get("jsonrpc") == "2.0" and resp.get("id") == rid
+    return (resp.get("jsonrpc") == "2.0"
+            and json_id_equal(resp.get("id"), rid)
             and "error" not in resp
+            and json_media_ok(headers)
             and result.get("protocolVersion") == negotiated
             and headers.count("mcp-protocol-version") == 1
             and headers.get("mcp-protocol-version") == negotiated
@@ -475,6 +508,9 @@ class Server:
         resp = json.loads(data)
         if "error" in resp:
             return resp, None
+        # A tool failure (isError true/absent) must never read as
+        # a successful payload here.
+        assert resp.get("result", {}).get("isError") is False, resp
         return resp, json.loads(resp["result"]["content"][0]["text"])
 
     def post(self, recipient="bob", subject="s"):
@@ -739,10 +775,12 @@ check("compat unsupported version negotiates to 2025-06-18 + fresh id "
       data[:120])
 issued11.add(negotiated_sid)
 sh = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
-status, _ = srv.call("POST", "/mcp",
-                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                     headers=sh)
-check("compat notifications/initialized 202", status == 202, str(status))
+status, data = srv.call(
+    "POST", "/mcp",
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    headers=sh)
+check("compat notifications/initialized 202, exactly empty body",
+      status == 202 and data == "", f"{status} {data[:40]!r}")
 status, _ = srv.call("POST", "/mcp",
                      {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
                      headers={"Mcp-Session-Id": "mb-" + "0" * 32,
@@ -767,7 +805,7 @@ status, h, _ = init("2025-06-18",
                     headers={"Mcp-Session-Id": "mb-" + "9" * 32})
 check("compat initialize with unknown id 404, none issued",
       status == 404 and no_issuance_ok(h), str(status))
-status, h, _ = init("2025-06-18")
+status, h, data = init("2025-06-18")
 reinit_sid = h.get("mcp-session-id", "")
 check("compat re-initialize without id fresh vs all prior ids "
       "+ exact reply",
@@ -912,11 +950,13 @@ srv.stop()
 # recovery; header-assertion harness; exception-path cleanup.
 path = with_data("")
 with Server(path) as srv:
-    status, h, _ = srv.call_h("POST", "/mcp", {
+    status, h, data = srv.call_h("POST", "/mcp", {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                    "clientInfo": {"name": "regression", "version": "0"}}})
     ssid = h.get("mcp-session-id", "")
+    check("pr2-r3 fixture initialize exact reply",
+          initialize_reply_ok(status, h, data, 1, "2025-06-18"), ssid)
     sh = {"Mcp-Session-Id": ssid, "MCP-Protocol-Version": "2025-06-18"}
     sessions = path + ".sessions"
     with open(sessions, "rb") as f:
@@ -1026,8 +1066,10 @@ with Server(path) as srv:
                         headers={"Mcp-Session-Id": sid,
                                  "MCP-Protocol-Version": "2025-06-18"})
 
-    _, h, _ = init14()
+    status, h, data = init14()
     tsid = h.get("mcp-session-id", "")
+    check("pr2-r4 fixture initialize (tombstone) exact reply",
+          initialize_reply_ok(status, h, data, 1, "2025-06-18"), tsid)
     srv.call("DELETE", "/mcp", headers={
         "Mcp-Session-Id": tsid, "MCP-Protocol-Version": "2025-06-18"})
     with open(sessions, "rb") as f:
@@ -1051,8 +1093,11 @@ with Server(path) as srv:
     status, _ = ping14(tsid)
     check("pr2-r4 restored tombstone ping 404", status == 404, str(status))
 
-    _, h, _ = init14()
+    status, h, data = init14()
     csid = h.get("mcp-session-id", "")
+    check("pr2-r4 fixture initialize (creation) exact reply",
+          initialize_reply_ok(status, h, data, 1, "2025-06-18",
+                              {tsid}), csid)
     with open(sessions, "rb") as f:
         created = f.read()
     short = created.replace(("+" + csid + " ").encode(),
@@ -1259,6 +1304,13 @@ def _interrupting_popen(*args, **kwargs):
     return proc
 
 subprocess.Popen = _interrupting_popen
+# A background shell launch inherits SIGINT as SIG_IGN and Python
+# preserves it, so install the default interrupt handler (and
+# unblock) for the injection, restoring both afterwards.
+_prev_handler = signal.signal(signal.SIGINT,
+                              signal.default_int_handler)
+_prev_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK,
+                                    {signal.SIGINT})
 try:
     Server(sig_path)
     sig_interrupted = False
@@ -1266,6 +1318,8 @@ except KeyboardInterrupt:
     sig_interrupted = True
 finally:
     subprocess.Popen = _real_popen
+    signal.pthread_sigmask(signal.SIG_SETMASK, _prev_mask)
+    signal.signal(signal.SIGINT, _prev_handler)
 check("pr2-r5 SIGINT before Popen returns kills child, "
       "removes fixtures, unregisters (no orphan)",
       sig_interrupted and "proc" in sig_captured
@@ -1274,6 +1328,114 @@ check("pr2-r5 SIGINT before Popen returns kills child, "
       and not os.path.exists(sig_path + ".sessions")
       and all(srv.proc is not sig_captured["proc"]
               for srv in _LIVE_SERVERS))
+
+# 16. R6: near-linear whole-history validation (scaling), opaque
+# Origin "null" rejected before the allowlist, exact rejected-
+# initialize status/id-type/media-type.
+path = with_data("")
+_live16 = "mb-" + "f" * 32
+_dead16 = "mb-" + "0" * 31 + "1"
+_hist = []
+for _i in range(8000):
+    _sid = f"mb-{_i:032x}"
+    _hist.append(f"+{_sid} 2025-06-18")
+    _hist.append(f"-{_sid}")
+_hist.append(f"+{_live16} 2025-06-18")
+with open(path + ".sessions", "w") as _f:
+    _f.write("\n".join(_hist) + "\n")
+with Server(path) as srv:
+    _sh16 = {"Mcp-Session-Id": _live16,
+             "MCP-Protocol-Version": "2025-06-18"}
+    _t0 = time.time()
+    status, h, data = srv.call_h(
+        "POST", "/mcp",
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers=_sh16)
+    _ping_s = time.time() - _t0
+    check("pr2-r6 ping on 8000-terminated + live history 200, "
+          "exact id/media, near-linear (<2s; quadratic was ~8.7s)",
+          status == 200 and _ping_s < 2.0
+          and json_id_equal(json.loads(data).get("id"), 1)
+          and "result" in json.loads(data) and json_media_ok(h),
+          f"{status} {_ping_s:.3f}s")
+    _t0 = time.time()
+    status_d, _ = srv.call(
+        "POST", "/mcp",
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        headers={"Mcp-Session-Id": _dead16,
+                 "MCP-Protocol-Version": "2025-06-18"})
+    status_h, _ = srv.call("GET", "/healthz", token=None)
+    status_i, h_i, data_i = srv.call_h("POST", "/mcp", {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18",
+                   "capabilities": {},
+                   "clientInfo": {"name": "regression",
+                                  "version": "0"}}})
+    _rest_s = time.time() - _t0
+    check("pr2-r6 terminated reuse 404 + healthz 200 + fresh "
+          "initialize exact on big history, all near-linear (<2s)",
+          status_d == 404 and status_h == 200 and _rest_s < 2.0
+          and initialize_reply_ok(status_i, h_i, data_i, 1,
+                                  "2025-06-18", {_live16}),
+          f"dead={status_d} healthz={status_h} init={status_i} "
+          f"{_rest_s:.3f}s")
+    # Rejected initialize: exact HTTP 200 (not 500), exact id
+    # type, singleton JSON media type, no issuance.
+    status, h, data = srv.call_h("POST", "/mcp", {
+        "jsonrpc": "2.0", "id": 77, "method": "initialize",
+        "params": {"protocolVersion": 20250618, "capabilities": {},
+                   "clientInfo": {"name": "regression",
+                                  "version": "0"}}})
+    _resp = json.loads(data)
+    check("pr2-r6 non-string protocolVersion -32602 at HTTP 200, "
+          "exact id/media, none issued",
+          status == 200
+          and _resp.get("error", {}).get("code") == -32602
+          and json_id_equal(_resp.get("id"), 77)
+          and _resp.get("jsonrpc") == "2.0"
+          and no_issuance_ok(h) and json_media_ok(h),
+          f"{status} {data[:120]}")
+
+path = with_data("")
+with Server(path, extra_env={
+        "MAILBOX_BLOOD_ALLOWED_ORIGINS":
+        "null, https://dummy.example"}) as srv:
+    _sessions16 = path + ".sessions"
+    _before16 = b""
+    if os.path.exists(_sessions16):
+        with open(_sessions16, "rb") as _f:
+            _before16 = _f.read()
+    status, h, _ = srv.call_h("OPTIONS", "/mcp", token=None, headers={
+        "Origin": "null",
+        "Access-Control-Request-Method": "POST"})
+    check("pr2-r6 preflight Origin null 403 despite allowlist "
+          "entry 'null', no CORS echo",
+          status == 403
+          and h.count("access-control-allow-origin") == 0,
+          str(status))
+    status, h, _ = srv.call_h("POST", "/mcp", {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18",
+                   "capabilities": {},
+                   "clientInfo": {"name": "regression",
+                                  "version": "0"}}},
+        headers={"Origin": "null"})
+    _after16 = b""
+    if os.path.exists(_sessions16):
+        with open(_sessions16, "rb") as _f:
+            _after16 = _f.read()
+    check("pr2-r6 authenticated initialize Origin null 403, none "
+          "issued, sessions unchanged",
+          status == 403 and no_issuance_ok(h)
+          and h.count("access-control-allow-origin") == 0
+          and _after16 == _before16, str(status))
+    status, h, _ = srv.call_h("OPTIONS", "/mcp", token=None, headers={
+        "Origin": "https://dummy.example",
+        "Access-Control-Request-Method": "POST"})
+    check("pr2-r6 real allowlist entry beside 'null' still "
+          "preflights 204 + echo",
+          status == 204
+          and h.get("access-control-allow-origin")
+          == "https://dummy.example", str(status))
 
 _temp_snapshot = list(_TEMP_FILES) + [p + ".sessions"
                                       for p in _TEMP_FILES] \

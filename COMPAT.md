@@ -108,7 +108,11 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   client) allowed; present Origin must be loopback
   (`127.0.0.1`/`localhost`/`[::1]`, any port, http/https) or an
   exact non-blank `MAILBOX_BLOOD_ALLOWED_ORIGINS` entry, else
-  **403** (including `Origin: null`, empty Origin — blank
+  **403** (including `Origin: null` — the opaque serialized
+  origin is rejected BEFORE the allowlist lookup, so an operator
+  allowlist entry literally `null` cannot override it; asserted
+  on preflight and authenticated initialize with `null` plus a
+  real entry configured — empty Origin — blank
   allowlist entries never match it — duplicate Origin in any
   combination, and non-UTF-8 Origin; the raw header block is
   parsed because the library lookup returns only the first field
@@ -192,13 +196,14 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **306 checks** at this head (120 default + 120
-strict + 7 harness self-tests + 6 occupied-port identity + 8
-restart persistence + 21 session-store
-failure/corruption/inconsistent-history/batch + 23
+Binary mode is **313 checks** at this head (120 default + 120
+strict + 10 harness self-tests + 6 occupied-port identity + 8
+restart persistence + 22 session-store
+failure/corruption/inconsistent-history/batch + 3 opaque-Origin
+allowlist-override + 23
 URL-mode validation/token/replacement + 1 assertion floor; the
 probe prints its own exact count,
-`RESULT ALL PASS (306 checks)`, and literal floor constants
+`RESULT ALL PASS (313 checks)`, and literal floor constants
 (`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
 the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any
@@ -224,10 +229,22 @@ Spawned instances register for
 cleanup before starting, so KeyboardInterrupt during startup
 kills the child and removes its fixtures; SIGINT is blocked
 across spawn until the child handle is stored, so an interrupt
-delivered before `Popen` returns cannot orphan it either.
-Initialize assertions are exact (correlation id, negotiated
-version in body and singleton header, singleton fresh session
-id, no issuance on rejection), the session-bound post is
+delivered before `Popen` returns cannot orphan it either. The
+SIGINT self-tests install/restore a known handler and mask, so
+they also pass under normal background shell execution (which
+inherits SIGINT as ignored). Whole-history session validation
+uses a keyed lifecycle index (near-linear): a regression seeds
+8,000 terminated sessions plus one live session and asserts
+ping, terminated reuse, healthz, and fresh initialize all
+complete well under the quadratic predecessor's ~8.7 s.
+Initialize assertions are exact (HTTP status, correlation id
+with exact JSON type — boolean `true` never satisfies integer
+`1` — negotiated version in body and singleton header,
+singleton fresh session id, singleton `application/json`
+response media type, no issuance on rejection, always on the
+current response body, fixture initializations included), the
+notification 202 body is asserted exactly empty, tool results
+require `isError` exactly false, the session-bound post is
 verified field-by-field and confirmed in the intended inbox,
 and raw fixtures send the canonical `Host: 127.0.0.1:<port>`
 authority like ordinary requests. Inherited
