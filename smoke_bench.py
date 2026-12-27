@@ -33,6 +33,27 @@ u = urllib.parse.urlparse(BASE)
 FAILURES = []
 
 
+def _no_duplicate_members(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON member {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def strict_loads(text):
+    """Reject duplicate JSON members (last-value-wins decode
+    would hide a conflicting first id/error/count)."""
+    return json.loads(
+        text, object_pairs_hook=_no_duplicate_members,
+        parse_constant=_reject_constant)
+
+
 def check(label, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  {detail}" if detail else ""))
     if not cond:
@@ -63,13 +84,13 @@ def rpc(c, method, params=None, rid=1, omit_id=False):
     if params is not None:
         body["params"] = params
     status, data = call(c, "POST", "/mcp", body)
-    return status, json.loads(data) if data else None
+    return status, strict_loads(data) if data else None
 
 
 def tool(c, name, args, rid=1):
     status, resp = rpc(c, "tools/call", {"name": name, "arguments": args}, rid)
     text = resp["result"]["content"][0]["text"]
-    return status, resp, json.loads(text)
+    return status, resp, strict_loads(text)
 
 
 def err_code(resp):
@@ -133,7 +154,7 @@ class Sse:
 def smoke():
     c = conn()
     status, data = call(c, "GET", "/healthz", token=None)
-    check("healthz", status == 200 and json.loads(data)["status"] == "ok", data)
+    check("healthz", status == 200 and strict_loads(data)["status"] == "ok", data)
     status, _ = call(c, "POST", "/mcp", {}, token=None)
     check("unauth /mcp 401", status == 401, str(status))
     status, _ = call(c, "GET", "/events", token=None)
@@ -175,7 +196,7 @@ def smoke():
     # ---- JSON-RPC errors ----
     def raw_rpc(payload):
         status, data = raw(c, "POST", "/mcp", payload)
-        return status, json.loads(data) if data else None
+        return status, strict_loads(data) if data else None
 
     _, resp = raw_rpc("nope")
     check("parse error -32700", err_code(resp) == -32700 and resp["id"] is None, json.dumps(resp))
@@ -234,7 +255,7 @@ def smoke():
     _, resp = rpc(c, "ping", rid=42)
     check("id number preserved", resp["id"] == 42)
     status, data = raw(c, "POST", "/mcp", '{"jsonrpc":"2.0","id":null,"method":"ping"}')
-    check("id null present -> response", status == 200 and json.loads(data)["id"] is None)
+    check("id null present -> response", status == 200 and strict_loads(data)["id"] is None)
 
     # notifications: no response, 202; side effects still happen
     status, resp = rpc(c, "ping", omit_id=True)
@@ -258,7 +279,7 @@ def smoke():
                 "sender": "alice", "recipient": "bob", "subject": "batch-post", "body": "b"}}},
     ]
     status, data = call(c, "POST", "/mcp", batch)
-    resp = json.loads(data)
+    resp = strict_loads(data)
     check("batch mixed -> 2 responses", status == 200 and isinstance(resp, list) and len(resp) == 2
           and resp[0]["id"] == 1 and resp[1]["id"] == "two", data[:160])
     _, resp = rpc(c, "notifications/unknown", rid=77)
@@ -268,7 +289,7 @@ def smoke():
         {"jsonrpc": "2.0", "method": "ping"},
         {"jsonrpc": "2.0", "id": 78, "method": "notifications/unknown"},
         {"jsonrpc": "2.0", "id": 79, "method": "ping"}])
-    resp = json.loads(data)
+    resp = strict_loads(data)
     check("batch notification + id-bearing notifications/* + ping",
           isinstance(resp, list) and len(resp) == 2
           and err_code(resp[0]) == -32601 and resp[0]["id"] == 78 and resp[1]["id"] == 79,

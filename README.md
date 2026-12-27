@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (120 checks) and `compat_probe.py` (337 checks). Performance numbers below are Oracle arm64.
+`regression.py` (127 checks) and `compat_probe.py` (348 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -166,7 +166,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (120 checks) covers torn-tail rejection (ASCII and
+`regression.py` (127 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
@@ -190,22 +190,34 @@ response body (fixture initializations included), exactly-empty
 notification 202 body, tool `isError` exactly false, SIGINT
 self-tests under background (SIG_IGN-inheriting) execution,
 complete singleton Content-Type parsing (unquoted list/malformed
-parameters 415 with no session append, quoted commas valid),
+parameters 415 with no session append, quoted commas valid,
+NBSP is not HTTP OWS on server or validators — SP/HTAB only,
+tokens validated before ASCII case folding),
 mutually exclusive initialize envelopes with required
 capabilities/serverInfo, central rejected-initialize validation,
 freshness vs the complete terminated/seeded history with the
-returned id proven usable, recovery confirming-read HTTP 200 +
+returned id proven usable on every successful initialize path
+(startup identity exact recorded version + ping, restart
+initial/sibling/final, store and regression fixtures incl.
+fallback/re-initialize) via exact empty-object ping results,
+duplicate JSON members rejected at decode (envelope, nested,
+tool-result, ghost), session-bound tool responses media-checked,
+live sibling + sidecar-prefix across the second restart
+(tombstone != history loss), URL-mode observed ids proven
+equal to ids created during the run by the binary-mode parent
+(standalone URL freshness is unseen-in-run only),
+recovery confirming-read HTTP 200 +
 byte-identical message file,
 independent assertion floor; CI runs both suites
 under `pipefail` so a failed test process cannot pass via `tee`).
-`compat_probe.py` binary mode is 337 checks (130 default + 130
-strict + 13 harness + 7 occupied-port identity incl. delayed child,
+`compat_probe.py` binary mode is 348 checks (132 default + 132
+strict + 16 harness + 8 occupied-port identity incl. delayed child,
 first-response protocol-failure no-retry,
 token-bound replacement, KeyboardInterrupt startup and SIGINT
-before Popen returns + 8 restart
+before Popen returns + 10 restart
 (shared issued-id history incl. startup ids) + 22 session-store
 failure/corruption/inconsistent-history/batch + 3 opaque-Origin
-allowlist-override + 23 URL-mode
+allowlist-override + 24 URL-mode
 validation/token/replacement (structured observed-401 proof,
 original fixtures cleaned on every handoff path)
 + 1 independent assertion floor); both scripts print their exact

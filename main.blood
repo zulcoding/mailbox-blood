@@ -1137,6 +1137,23 @@ fn split_quoted(s: str, delim: u8) -> (bool, Vec<str>) {
     (true, parts)
 }
 
+// Trim HTTP optional whitespace only: SP / HTAB (RFC 9110).
+// A Unicode trim would also remove NBSP (UTF-8 C2 A0), laundering
+// "application/json;<NBSP>charset=utf-8" into a valid media type;
+// with OWS-only trimming the NBSP bytes stay and token/media
+// validation rejects them.
+fn trim_ows(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == 32 || s.byte(start) == 9) {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
 // Accept handling: absent header allows anything (legacy clients);
 // a present header must allow the media type we will return, else
 // 406. Repeated Accept fields combine into one list (RFC 9110).
@@ -1185,7 +1202,7 @@ fn accept_allows(accept: HeaderValues, media: str) -> bool {
             continue
         }
         for part in parts {
-            if part.trim().len() == 0 {
+            if trim_ows(part.clone()).len() == 0 {
                 continue
             }
             let (segs_ok, params) = split_quoted(part.clone(), 59)
@@ -1193,7 +1210,7 @@ fn accept_allows(accept: HeaderValues, media: str) -> bool {
                 malformed_any = true
                 continue
             }
-            let token = lower_ascii(params[0].trim().clone())
+            let token = lower_ascii(trim_ows(params[0].clone()))
             // Validate type "/" subtype (or */*, type/*).
             let slash: i64 = -1
             let slashes: u64 = 0
@@ -1236,7 +1253,7 @@ fn accept_allows(accept: HeaderValues, media: str) -> bool {
             let seen_names: Vec<str> = []
             let p: u64 = 1
             while p < params.len() {
-                let seg = params[p].trim().clone()
+                let seg = trim_ows(params[p].clone())
                 if seg.len() == 0 {
                     // Empty parameter slot: grammatical per RFC
                     // 9110 section 5.6.6 ("application/json;").
@@ -1337,13 +1354,13 @@ fn json_content_type_ok(ct: str) -> bool {
     if !split_ok {
         return false
     }
-    if lower_ascii(parts[0].trim().clone()) != "application/json" {
+    if lower_ascii(trim_ows(parts[0].clone())) != "application/json" {
         return false
     }
     let seen_names: Vec<str> = []
     let p: u64 = 1
     while p < parts.len() {
-        let seg = parts[p].trim().clone()
+        let seg = trim_ows(parts[p].clone())
         if seg.len() == 0 {
             p += 1
             continue

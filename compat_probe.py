@@ -70,8 +70,8 @@ CHECKS = [0]
 # drops the URL sub-run below EXPECTED_PROBE_CHECKS and the binary
 # run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_PROBE_CHECKS = 130
-EXPECTED_TOTAL_CHECKS = 337
+EXPECTED_PROBE_CHECKS = 132
+EXPECTED_TOTAL_CHECKS = 348
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -81,6 +81,21 @@ def check(label, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  {detail}" if detail else ""))
     if not cond:
         FAILURES.append(label)
+
+
+def _ows_strip(value):
+    """HTTP optional whitespace is SP / HTAB only (RFC 9110).
+    Python str.strip() also removes NBSP and other Unicode
+    spaces, which would launder a malformed field such as
+    ``application/json;<NBSP>charset=utf-8`` into a valid one."""
+    return value.strip(" \t")
+
+
+def _ascii_lower(value):
+    """ASCII-only case folding: str.lower() maps e.g. the Kelvin
+    sign to 'k', inventing an ASCII token that was never sent."""
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c
+                   for c in value)
 
 
 class Headers:
@@ -98,16 +113,16 @@ class Headers:
     def __init__(self, pairs):
         self._values = {}
         for name, value in pairs:
-            self._values.setdefault(name.lower(), []).append(value.strip())
+            self._values.setdefault(_ascii_lower(name), []).append(_ows_strip(value))
 
     def all(self, name):
-        return list(self._values.get(name.lower(), []))
+        return list(self._values.get(_ascii_lower(name), []))
 
     def count(self, name):
-        return len(self._values.get(name.lower(), []))
+        return len(self._values.get(_ascii_lower(name), []))
 
     def get(self, name, default=None):
-        values = self._values.get(name.lower(), [])
+        values = self._values.get(_ascii_lower(name), [])
         if len(values) == 1:
             return values[0]
         if len(values) > 1:
@@ -115,15 +130,15 @@ class Headers:
         return default
 
     def __contains__(self, name):
-        return name.lower() in self._values
+        return _ascii_lower(name) in self._values
 
 
 def header_tokens(headers, name):
     """Exact comma-separated header tokens, case-normalized.
     Substring checks would accept Vary: X-Origin or Allow: XPOST;
     a repeated field poisons the set instead of being folded."""
-    tokens = {t.strip().lower() for v in headers.all(name)
-              for t in v.split(",") if t.strip()}
+    tokens = {_ascii_lower(_ows_strip(t)) for v in headers.all(name)
+              for t in v.split(",") if _ows_strip(t)}
     if headers.count(name) > 1:
         tokens.add(Headers.DUPLICATE)
     return tokens
@@ -133,8 +148,8 @@ def header_tokens_exact(headers, name):
     """Like header_tokens but case-SENSITIVE: HTTP method names in
     Allow / Access-Control-Allow-Methods are case-sensitive, so a
     lowercased advertisement must not satisfy the assertion."""
-    tokens = {t.strip() for v in headers.all(name)
-              for t in v.split(",") if t.strip()}
+    tokens = {_ows_strip(t) for v in headers.all(name)
+              for t in v.split(",") if _ows_strip(t)}
     if headers.count(name) > 1:
         tokens.add(Headers.DUPLICATE)
     return tokens
@@ -161,6 +176,53 @@ def json_id_equal(actual, expected):
     if isinstance(actual, bool) or isinstance(expected, bool):
         return actual is expected
     return type(actual) is type(expected) and actual == expected
+
+
+def _no_duplicate_members(pairs):
+    """object_pairs_hook rejecting duplicate members at ANY
+    nesting level. Plain json.loads is last-value-wins, so a
+    response carrying a conflicting first ``id``/``error``/
+    ``count`` member validated as its final value while a
+    duplicate-rejecting or first-value client saw another
+    response entirely."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON member {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(name):
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def strict_loads(text):
+    """JSON decode rejecting duplicate members and the non-JSON
+    constants NaN/Infinity that json.loads otherwise accepts."""
+    return json.loads(text, object_pairs_hook=_no_duplicate_members,
+                      parse_constant=_reject_json_constant)
+
+
+def decode_json(text):
+    """strict_loads, or None on any decode failure (duplicate
+    members included): validators reject None, so a duplicated
+    envelope fails its check instead of crashing the suite."""
+    try:
+        return strict_loads(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def tool_text_json(resp):
+    """Strictly decoded JSON inside a tool result's text item,
+    or None when the shape is wrong or the inner JSON has
+    duplicate members (e.g. a ghost inbox ``count`` twice)."""
+    try:
+        text = resp["result"]["content"][0]["text"]
+    except (TypeError, KeyError, IndexError):
+        return None
+    return decode_json(text) if isinstance(text, str) else None
 
 
 _TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
@@ -227,20 +289,27 @@ def parse_media_type(value):
     parts = _split_quoted(value, ";")
     if parts is None:
         return None
-    media = parts[0].strip().lower()
-    halves = media.split("/")
+    # OWS is SP/HTAB only: an NBSP before a parameter (or around
+    # the media type) is malformed, never trimmed away. Tokens
+    # are validated as sent, BEFORE case folding, so a non-ASCII
+    # character that lowercases into ASCII cannot invent one.
+    media_raw = _ows_strip(parts[0])
+    halves = media_raw.split("/")
     if len(halves) != 2 or not all(
             _TOKEN_RE.fullmatch(h) for h in halves):
         return None
+    media = _ascii_lower(media_raw)
     seen = set()
     for raw in parts[1:]:
-        seg = raw.strip()
+        seg = _ows_strip(raw)
         if not seg:
             continue
-        name, eq, pvalue = seg.partition("=")
-        name = name.lower()
-        if not eq or not _TOKEN_RE.fullmatch(name) \
-                or not _valid_param_value(pvalue) or name in seen:
+        name_raw, eq, pvalue = seg.partition("=")
+        if not eq or not _TOKEN_RE.fullmatch(name_raw) \
+                or not _valid_param_value(pvalue):
+            return None
+        name = _ascii_lower(name_raw)
+        if name in seen:
             return None
         seen.add(name)
     return media
@@ -280,6 +349,15 @@ def jsonrpc_result_ok(resp, rid):
             and set(resp) == {"jsonrpc", "id", "result"}
             and resp.get("jsonrpc") == "2.0"
             and json_id_equal(resp.get("id"), rid))
+
+
+def ping_result_ok(resp, rid):
+    """Exact MCP ping success: success envelope whose result is
+    exactly the empty object. result:null/false/[]/0 or extra
+    members are not a ping proof, however envelope-shaped."""
+    return (jsonrpc_result_ok(resp, rid)
+            and isinstance(resp.get("result"), dict)
+            and resp["result"] == {})
 
 
 def tool_result_ok(resp, rid=1):
@@ -380,7 +458,7 @@ def replacement_rejection_ok(returncode, stdout):
     if returncode != 0:
         return False
     try:
-        verdict = json.loads(stdout.strip())
+        verdict = strict_loads(stdout.strip())
     except (ValueError, AttributeError):
         return False
     return verdict == {"expect_unauthorized": True, "status": 401,
@@ -463,7 +541,7 @@ class Client:
         if params is not None:
             body["params"] = params
         status, h, data = self.call("POST", body=body, headers=headers)
-        return status, h, json.loads(data) if data else None
+        return status, h, decode_json(data) if data else None
 
     def initialize(self, version="2025-06-18", headers=None, rid=1):
         return self.rpc("initialize", {
@@ -497,8 +575,8 @@ class Client:
         for line in head.split(b"\r\n")[1:]:
             if b":" in line:
                 k, v = line.split(b":", 1)
-                pairs.append((k.strip().decode(errors="replace"),
-                              v.strip().decode(errors="replace")))
+                pairs.append((k.strip(b" \t").decode(errors="replace"),
+                              v.strip(b" \t").decode(errors="replace")))
         headers = Headers(pairs)
         self._note_issued(headers)
         return status, headers, resp_body.decode(errors="replace")
@@ -508,7 +586,31 @@ def session_headers(sid, version="2025-06-18"):
     return {"Mcp-Session-Id": sid, "MCP-Protocol-Version": version}
 
 
-def probe(cli, strict=False):
+def session_usable(cli, sid, version="2025-06-18"):
+    """The returned id actually works: ping under it with the
+    negotiated protocol version, exact empty-object result,
+    singleton JSON media. A well-formed but unissued/recycled
+    id (404) or a version-mismatched record (400) fails."""
+    if not valid_sid(sid):
+        return False
+    try:
+        status, headers, resp = cli.rpc(
+            "ping", headers=session_headers(sid, version))
+    except OSError:
+        return False
+    return (status == 200 and json_media_ok(headers)
+            and ping_result_ok(resp, 1))
+
+
+def probe(cli, strict=False, history_complete=True):
+    # history_complete: binary mode shares ONE issued-id set with
+    # the spawned instance (startup identity ids included), so
+    # freshness is judged against the complete store history.
+    # Standalone URL mode cannot see pre-existing store history:
+    # freshness there means only "unseen earlier in this run"
+    # (the binary-mode parent additionally proves the URL
+    # sub-run's observed ids are exactly the ids created during
+    # that run, by comparing against the session sidecar).
     tag = "strict" if strict else "default"
     ping_body = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
     # Raw fixtures must use the configured (possibly CLI-supplied)
@@ -533,16 +635,14 @@ def probe(cli, strict=False):
         # well-formed/fresh-looking: ping under it (a recycled
         # terminated id would 404 here even if a freshness set
         # somewhere omitted it).
-        usable = False
-        if valid_sid(new_sid):
-            p_status, p_h, p_resp = cli.rpc(
-                "ping", headers=session_headers(
-                    new_sid, negotiated_version(version)))
-            usable = (p_status == 200 and json_media_ok(p_h)
-                      and jsonrpc_result_ok(p_resp, 1))
-        check(f"[{tag}] {label} issues fresh well-formed session id "
-              "+ exact initialize reply (id, negotiated body/header) "
-              "+ returned id usable",
+        usable = session_usable(cli, new_sid,
+                                negotiated_version(version))
+        fresh = ("fresh vs complete history" if history_complete
+                 else "unseen earlier in this run (URL mode: "
+                      "pre-existing history not visible)")
+        check(f"[{tag}] {label} issues {fresh} well-formed "
+              "session id + exact initialize reply (id, negotiated "
+              "body/header) + returned id usable",
               initialize_reply_ok(status, hh, resp, 1,
                                   negotiated_version(version), before)
               and usable,
@@ -640,26 +740,33 @@ def probe(cli, strict=False):
     marker = secrets.token_hex(8)
     subject = f"compat-{tag}-{marker}"
     body_text = f"b-{marker}"
-    status, _, resp = cli.rpc("tools/call", {
+    status, h_post, resp = cli.rpc("tools/call", {
         "name": "post_message",
         "arguments": {"sender": "probe", "recipient": "bob",
                       "subject": subject, "body": body_text}},
         headers=session_headers(sid))
-    posted = json.loads(resp["result"]["content"][0]["text"])
-    status_r, _, resp_r = cli.rpc("tools/call", {
+    posted = tool_text_json(resp)
+    if not isinstance(posted, dict):
+        posted = {}
+    status_r, h_read, resp_r = cli.rpc("tools/call", {
         "name": "read_inbox",
         "arguments": {"recipient": "bob", "limit": 50}},
         headers=session_headers(sid))
-    inbox = json.loads(resp_r["result"]["content"][0]["text"])
-    in_bob = [m for m in inbox["messages"]
+    inbox = tool_text_json(resp_r)
+    messages = inbox.get("messages") if isinstance(inbox, dict) else []
+    if not isinstance(messages, list):
+        messages = []
+    in_bob = [m for m in messages
               if isinstance(m, dict)
               and type(m.get("id")) is int
               and m.get("id") == posted.get("id")
               and m.get("subject") == subject]
     check(f"[{tag}] tools/call post with session: exact sender/"
           "recipient/subject/body/id, confirmed in bob inbox",
-          status == 200 and tool_result_ok(resp)
-          and status_r == 200 and tool_result_ok(resp_r)
+          status == 200 and json_media_ok(h_post)
+          and tool_result_ok(resp)
+          and status_r == 200 and json_media_ok(h_read)
+          and tool_result_ok(resp_r)
           and message_record_ok(posted, "probe", "bob",
                                 subject, body_text)
           and len(in_bob) == 1
@@ -877,7 +984,9 @@ def probe(cli, strict=False):
             ('application/json; note="a,b;c"', 200,
              "quoted comma/semicolon parameter"),
             ("Application/JSON; Charset=UTF-8", 200,
-             "case-insensitive media/parameter")):
+             "case-insensitive media/parameter"),
+            ("application/json;\tcharset=utf-8", 200,
+             "tab OWS before parameter")):
         status, _, _ = cli.call(
             "POST",
             raw_body='{"jsonrpc":"2.0","id":1,"method":"ping"}',
@@ -895,6 +1004,18 @@ def probe(cli, strict=False):
     check(f"[{tag}] initialize malformed singleton Content-Type "
           "415, none issued",
           status == 415 and no_issuance_ok(h_ct), str(status))
+    # NBSP (UTF-8 C2 A0) is not HTTP OWS: only SP/HTAB may
+    # surround the ";" parameter separator. Raw bytes, because
+    # a str header would be latin-1 encoded by http.client.
+    check(f"[{tag}] Content-Type NBSP before parameter is not "
+          "OWS 415 (raw UTF-8)",
+          cli.raw("POST", [
+              auth_line,
+              b"Content-Type: application/json;\xc2\xa0charset=utf-8",
+              b"Accept: application/json",
+              f"Mcp-Session-Id: {sid}".encode(),
+              b"MCP-Protocol-Version: 2025-06-18",
+          ], ping_body)[0] == 415)
 
     # --- Origin ---
     status, h6, _ = cli.rpc("tools/list", headers={
@@ -1060,7 +1181,7 @@ def probe(cli, strict=False):
                                            "method": "ping"}, token=None)
     check(f"[{tag}] unauthenticated 401 + WWW-Authenticate Bearer",
           status == 401
-          and h9.get("www-authenticate", "").strip().lower() == "bearer",
+          and _ascii_lower(_ows_strip(h9.get("www-authenticate", ""))) == "bearer",
           f"{status} {h9.get('www-authenticate')}")
 
     # --- DELETE termination ---
@@ -1331,7 +1452,7 @@ class Spawned:
                 time.sleep(0.05)
                 continue
             try:
-                health = json.loads(body)
+                health = decode_json(body) or {}
             except ValueError:
                 health = {}
             if status != 200 or health.get("service") != "mailbox-blood" \
@@ -1363,10 +1484,20 @@ class Spawned:
                 recorded = f.read().splitlines()
         except OSError:
             recorded = []
-        if not any(line.split(" ")[0] == f"+{sid}" for line in recorded):
+        # The recorded creation must match the advertised
+        # negotiated version exactly: a first-token-only match
+        # passed a record rewritten to another version, whose
+        # session then 400s under the advertised version.
+        if f"+{sid} 2025-06-18" not in recorded:
             raise _ProtocolSpawn(
                 "port answered by an unrelated instance "
-                "(session not in own .sessions file)")
+                "(session/version not in own .sessions file)")
+        # And the returned id must be usable under the
+        # advertised version, like every other initialize path.
+        if not session_usable(cli, sid, "2025-06-18"):
+            raise _ProtocolSpawn(
+                "identity session id not usable under advertised "
+                "protocol version")
         if self.proc.poll() is not None or not _owns_listener(
                 self.proc, self.port):
             raise _ProtocolSpawn(
@@ -1566,6 +1697,48 @@ def identity_probe(binary):
               "startup, no retry conceals it",
               mutant_raised and init_calls[0] == 1,
               f"raised={mutant_raised} init_calls={init_calls[0]}")
+        # Recorded-version mismatch mutation: rewrite the startup
+        # session's recorded version to 2025-03-26 after the
+        # initialize reply negotiated 2025-06-18. Startup must
+        # fail (exact record + usable ping), never pass on a
+        # first-token presence match or retry.
+        fd, mismatch_data = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        mismatch_calls = [0]
+
+        def version_mutant(self, *args, **kwargs):
+            status, hh, resp = real_initialize(self, *args, **kwargs)
+            mismatch_calls[0] += 1
+            msid = hh.get("mcp-session-id", "")
+            try:
+                with open(mismatch_data + ".sessions") as f:
+                    rec = f.read()
+                with open(mismatch_data + ".sessions", "w") as f:
+                    f.write(rec.replace(
+                        f"+{msid} 2025-06-18",
+                        f"+{msid} 2025-03-26"))
+            except OSError:
+                pass
+            return status, hh, resp
+
+        Client.initialize = version_mutant
+        try:
+            Spawned(binary, strict=False, data=mismatch_data)
+            mismatch_raised = False
+        except _ProtocolSpawn:
+            mismatch_raised = True
+        finally:
+            Client.initialize = real_initialize
+            for _path in (mismatch_data, mismatch_data + ".sessions"):
+                try:
+                    os.unlink(_path)
+                except OSError:
+                    pass
+        check("[identity] recorded-version mismatch fails startup, "
+              "no retry conceals it",
+              mismatch_raised and mismatch_calls[0] == 1,
+              f"raised={mismatch_raised} "
+              f"init_calls={mismatch_calls[0]}")
     finally:
         occupier.stop()
 
@@ -1584,19 +1757,33 @@ def persistence_probe(binary):
         status, h, resp = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
         check("[restart] initial session id fresh vs startup id "
-              "+ exact initialize reply",
+              "+ exact initialize reply + returned id usable",
               initialize_reply_ok(status, h, resp, 1, "2025-06-18",
-                                  before), sid)
+                                  before)
+              and session_usable(cli, sid), sid)
+        # Live sibling carried across BOTH restarts: after the
+        # second restart its survival distinguishes tombstone
+        # persistence from complete history loss (both give the
+        # terminated id a 404).
+        before = set(issued)
+        status, h, resp = cli.initialize("2025-06-18")
+        sibling = h.get("mcp-session-id", "")
+        check("[restart] live sibling initialize fresh vs all ids "
+              "+ exact reply + returned id usable",
+              initialize_reply_ok(status, h, resp, 1, "2025-06-18",
+                                  before)
+              and session_usable(cli, sibling), sibling)
         marker = secrets.token_hex(8)
         subject = f"persist-restart-{marker}"
         body_text = f"b-{marker}"
-        post_status, _, resp = cli.rpc("tools/call", {
+        post_status, h_post, resp = cli.rpc("tools/call", {
             "name": "post_message",
             "arguments": {"sender": "probe", "recipient": "bob",
                           "subject": subject, "body": body_text}},
             headers=session_headers(sid))
-        assert post_status == 200 and tool_result_ok(resp), resp
-        posted = json.loads(resp["result"]["content"][0]["text"])
+        assert post_status == 200 and json_media_ok(h_post) \
+            and tool_result_ok(resp), resp
+        posted = tool_text_json(resp) or {}
         history_before = set(issued)
         srv.restart()
         cli = Client(srv.port, srv.token, issued=issued)
@@ -1610,19 +1797,23 @@ def persistence_probe(binary):
         check("[restart] session survives restart",
               status == 200 and json_media_ok(h)
               and jsonrpc_result_ok(resp, 1), str(status))
-        status, _, resp = cli.rpc("tools/call", {
+        status, h_read, resp = cli.rpc("tools/call", {
             "name": "read_inbox",
             "arguments": {"recipient": "bob", "limit": 10}},
             headers=session_headers(sid))
-        inbox = json.loads(resp["result"]["content"][0]["text"])
-        in_bob = [m for m in inbox["messages"]
+        inbox = tool_text_json(resp)
+        messages = inbox.get("messages") if isinstance(inbox, dict) else []
+        if not isinstance(messages, list):
+            messages = []
+        in_bob = [m for m in messages
                   if isinstance(m, dict)
                   and type(m.get("id")) is int
                   and m.get("id") == posted.get("id")
                   and m.get("subject") == subject]
         check("[restart] message survives restart: exact record "
               "in bob inbox",
-              status == 200 and tool_result_ok(resp)
+              status == 200 and json_media_ok(h_read)
+              and tool_result_ok(resp)
               and message_record_ok(posted, "probe", "bob",
                                     subject, body_text)
               and len(in_bob) == 1
@@ -1633,8 +1824,24 @@ def persistence_probe(binary):
         status, _, _ = cli.call("DELETE", headers={
             **session_headers(sid), "Accept": "application/json"})
         check("[restart] DELETE after restart 204", status == 204, str(status))
+        with open(srv.data + ".sessions", "rb") as f:
+            history_before_second = f.read()
         srv.restart()
         cli = Client(srv.port, srv.token, issued=issued)
+        with open(srv.data + ".sessions", "rb") as f:
+            history_after_second = f.read()
+        # Tombstone persistence != history loss: the whole prior
+        # sidecar must still be the prefix (startup only appends)
+        # AND the live sibling must still work. Deleting the
+        # sidecar between shutdown and startup fails both.
+        check("[restart] live sibling + full history survive "
+              "second restart (tombstone != history loss)",
+              history_after_second.startswith(history_before_second)
+              and len(history_after_second)
+              > len(history_before_second)
+              and session_usable(cli, sibling),
+              f"history {len(history_before_second)}->"
+              f"{len(history_after_second)} sibling={sibling}")
         status, _, _ = cli.rpc("tools/list",
                                headers=session_headers(sid))
         check("[restart] terminated session stays 404 after restart",
@@ -1647,9 +1854,11 @@ def persistence_probe(binary):
         status, h, resp = cli.initialize("2025-06-18")
         new_sid = h.get("mcp-session-id", "")
         check("[restart] re-initialize without id fresh vs ALL ids "
-              "(startup + explicit + restarts) + exact reply",
+              "(startup + explicit + restarts) + exact reply "
+              "+ returned id usable",
               initialize_reply_ok(status, h, resp, 1, "2025-06-18",
                                   before)
+              and session_usable(cli, new_sid)
               and not srv.issued_duplicates,
               f"{status} {new_sid} history={len(before)}")
     finally:
@@ -1668,9 +1877,11 @@ def store_failure_probe(binary):
         before = set(srv.issued_ids)
         status, h, resp = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
-        check("[store] fixture initialize exact reply + fresh id",
+        check("[store] fixture initialize exact reply + fresh id "
+              "+ returned id usable",
               initialize_reply_ok(status, h, resp, 1, "2025-06-18",
-                                  before), sid)
+                                  before)
+              and session_usable(cli, sid), sid)
         sessions = srv.data + ".sessions"
         with open(sessions, "rb") as f:
             saved = f.read()
@@ -1715,7 +1926,7 @@ def store_failure_probe(binary):
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 42, "method": "tools/list"},
             ], headers=session_headers(sid))
-            batch = json.loads(data) if data else None
+            batch = decode_json(data) if data else None
             check("[store] batch broken store 500 array, per-request "
                   "ids preserved, notification no entry",
                   status == 500 and json_media_ok(h)
@@ -1750,20 +1961,20 @@ def store_failure_probe(binary):
         status, h, resp = cli.rpc("ping", headers=session_headers(sid))
         check("[store] same session works after store recovery",
               status == 200 and json_media_ok(h)
-              and jsonrpc_result_ok(resp, 1), str(status))
+              and ping_result_ok(resp, 1), str(status))
         status, h_batch, data = cli.call("POST", body=[
             {"jsonrpc": "2.0", "id": "r5-1", "method": "ping"},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 42, "method": "ping"},
         ], headers=session_headers(sid))
-        batch = json.loads(data) if data else None
+        batch = decode_json(data) if data else None
         # The confirming read's OWN HTTP status: a 500 carrying a
         # successful-looking payload must not prove recovery.
         read_status, h_read, resp = cli.rpc("tools/call", {
             "name": "read_inbox",
             "arguments": {"recipient": "store-ghost", "limit": 10}},
             headers=session_headers(sid))
-        ghost = json.loads(resp["result"]["content"][0]["text"])
+        ghost = tool_text_json(resp)
         with open(srv.data, "rb") as f:
             messages_after = f.read()
         check("[store] batch healthy after recovery (ids correlated); "
@@ -1772,9 +1983,10 @@ def store_failure_probe(binary):
               and read_status == 200 and json_media_ok(h_read)
               and tool_result_ok(resp)
               and isinstance(batch, list) and len(batch) == 2
-              and jsonrpc_result_ok(batch[0], "r5-1")
-              and jsonrpc_result_ok(batch[1], 42)
+              and ping_result_ok(batch[0], "r5-1")
+              and ping_result_ok(batch[1], 42)
               and ghost == {"messages": [], "count": 0}
+              and isinstance(ghost, dict)
               and type(ghost.get("count")) is int
               and messages_after == messages_before,
               f"batch={status} read={read_status} {data[:120]} "
@@ -1812,9 +2024,10 @@ def store_failure_probe(binary):
         status, h, resp = cli.initialize("2025-06-18")
         sid2 = h.get("mcp-session-id", "")
         check("[store] fresh session for creation-corruption fixture "
-              "+ exact initialize reply",
+              "+ exact initialize reply + returned id usable",
               initialize_reply_ok(status, h, resp, 1, "2025-06-18",
-                                  before), sid2)
+                                  before)
+              and session_usable(cli, sid2), sid2)
         with open(sessions, "rb") as f:
             created = f.read()
         short = created.replace(
@@ -1841,7 +2054,7 @@ def store_failure_probe(binary):
         status, h, resp = cli.rpc("ping", headers=session_headers(sid2))
         check("[store] restored creation record ping 200 again",
               status == 200 and json_media_ok(h)
-              and jsonrpc_result_ok(resp, 1), str(status))
+              and ping_result_ok(resp, 1), str(status))
         # Lifecycle-inconsistent restored histories fail closed:
         # ping AND fresh initialize are 500/-32603 with ids
         # preserved, nothing is appended, and restoring the
@@ -1876,7 +2089,7 @@ def store_failure_probe(binary):
                                              500, -32603)
                   and after == inconsistent
                   and status_r == 200 and json_media_ok(h_r)
-                  and jsonrpc_result_ok(resp_r, 1),
+                  and ping_result_ok(resp_r, 1),
                   f"ping={status} init={status_i} recovery={status_r}")
     finally:
         srv.stop()
@@ -2031,7 +2244,20 @@ def url_mode_probe(binary, expected_checks):
     srv = Spawned(binary, strict=False)
     other = srv.token
     replacement = None
+
+    def creation_ids():
+        ids = set()
+        try:
+            with open(srv.data + ".sessions") as f:
+                for line in f:
+                    if line.startswith("+"):
+                        ids.add(line[1:].split(" ")[0].strip())
+        except OSError:
+            pass
+        return ids
+
     try:
+        creations_before = creation_ids()
         run = subprocess.run(
             [sys.executable, os.path.abspath(__file__),
              f"http://127.0.0.1:{srv.port}", other],
@@ -2043,6 +2269,27 @@ def url_mode_probe(binary, expected_checks):
               and expected_checks == EXPECTED_PROBE_CHECKS,
               f"rc={run.returncode} sub-run checks={count} "
               f"expected={expected_checks}")
+        # Freshness proof the standalone URL run cannot make
+        # itself: the ids it observed must be EXACTLY the ids
+        # created in the sidecar during that run. Substituting a
+        # pre-existing live id (ping-usable, unseen in-run) or a
+        # recycled one fails here even though the sub-run's own
+        # observed-only freshness check cannot see it.
+        observed_match = re.search(
+            r"^OBSERVED-SESSIONS ([0-9a-z,-]*)$", run.stdout,
+            re.MULTILINE)
+        observed = ({x for x in observed_match.group(1).split(",")
+                     if x} if observed_match else None)
+        creations_after = creation_ids()
+        check("[url-mode] observed session ids == ids created "
+              "during URL run (no pre-existing/recycled "
+              "substitution)",
+              observed is not None
+              and observed == creations_after - creations_before
+              and not (observed & creations_before),
+              f"observed={None if observed is None else len(observed)} "
+              f"created={len(creations_after - creations_before)} "
+              f"pre-existing={len(creations_before)}")
         check("[harness] zero-assertion sub-run is rejected",
               parse_result_count("RESULT ALL PASS (0 checks)") == 0
               and parse_result_count("RESULT ALL PASS") is None
@@ -2174,6 +2421,40 @@ def origin_null_probe(binary):
         srv.stop()
 
 
+def _usable_mutations_rejected():
+    """session_usable against scripted ping replies: an unissued
+    id (404), a null ping result, and a text/plain ping must
+    all fail; only 200 + JSON media + exact {} passes."""
+    sid = "mb-" + "a" * 32
+    replies = [
+        (404, Headers([("Content-Type", "application/json")]),
+         {"jsonrpc": "2.0", "id": 1,
+          "error": {"code": -32001, "message": "unknown"}}),
+        (200, Headers([("Content-Type", "application/json")]),
+         {"jsonrpc": "2.0", "id": 1, "result": None}),
+        (200, Headers([("Content-Type", "text/plain")]),
+         {"jsonrpc": "2.0", "id": 1, "result": {}}),
+        (200, Headers([("Content-Type",
+                        "application/json;\u00a0charset=utf-8")]),
+         {"jsonrpc": "2.0", "id": 1, "result": {}}),
+    ]
+
+    class _FakeCli:
+        def __init__(self, reply):
+            self.reply = reply
+
+        def rpc(self, method, params=None, rid=1, headers=None,
+                omit_id=False):
+            return self.reply
+
+    good = (200, Headers([("Content-Type", "application/json")]),
+            {"jsonrpc": "2.0", "id": 1, "result": {}})
+    return (session_usable(_FakeCli(good), sid)
+            and all(not session_usable(_FakeCli(r), sid)
+                    for r in replies)
+            and not session_usable(_FakeCli(good), "mb-"))
+
+
 def harness_probe():
     """Assertion-harness self-tests: repeated response fields and
     case-folded method names must NOT satisfy the assertions."""
@@ -2222,6 +2503,51 @@ def harness_probe():
               'application/json; charset="utf-8')]))
           and not json_media_ok(Headers([("Content-Type",
               "application/json; a=1; A=2")])))
+    check("[harness] NBSP is not HTTP OWS in media type "
+          "(SP/HTAB are, Kelvin sign invents no token)",
+          json_media_ok(Headers([("Content-Type",
+                                  "application/json;\tcharset=utf-8")]))
+          and json_media_ok(Headers([("Content-Type",
+                                      "application/json ; charset=utf-8")]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json;\u00a0charset=utf-8")]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json\u00a0; charset=utf-8")]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json; charset=utf-8\u00a0")]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json; \u212aey=1")])))
+    check("[harness] ping result exact empty object + usable "
+          "helper rejects 404/null-result/text-plain ping",
+          ping_result_ok({"jsonrpc": "2.0", "id": 1, "result": {}}, 1)
+          and not ping_result_ok(
+              {"jsonrpc": "2.0", "id": 1, "result": None}, 1)
+          and not ping_result_ok(
+              {"jsonrpc": "2.0", "id": 1, "result": False}, 1)
+          and not ping_result_ok(
+              {"jsonrpc": "2.0", "id": 1, "result": []}, 1)
+          and not ping_result_ok(
+              {"jsonrpc": "2.0", "id": 1, "result": 0}, 1)
+          and not ping_result_ok(
+              {"jsonrpc": "2.0", "id": 1, "result": {"x": 1}}, 1)
+          and _usable_mutations_rejected())
+    check("[harness] duplicate JSON members rejected at decode "
+          "(envelope/error/nested/tool-result/ghost)",
+          decode_json('{"jsonrpc":"2.0","id":9,"id":1,'
+                      '"result":{}}') is None
+          and decode_json('{"jsonrpc":"2.0","id":1,"error":'
+                          '{"code":-1,"code":-32603,'
+                          '"message":"x"}}') is None
+          and decode_json('{"jsonrpc":"2.0","id":1,"result":'
+                          '{"protocolVersion":"a",'
+                          '"protocolVersion":"b"}}') is None
+          and decode_json('{"messages":[],"count":9,'
+                          '"count":0}') is None
+          and tool_text_json({"result": {"content": [
+              {"type": "text",
+               "text": '{"count":9,"count":0}'}]}}) is None
+          and decode_json('{"id":1,"result":{}}')
+          == {"id": 1, "result": {}})
     _tool_ok = {"jsonrpc": "2.0", "id": 1, "result": {
         "isError": False,
         "content": [{"type": "text", "text": "{}"}]}}
@@ -2371,8 +2697,13 @@ def main():
             sys.exit(2)
         token = sys.argv[2] if len(sys.argv) > 2 else TOKEN
         print(f"probing already-running DUMMY instance at {target} "
-              "(strict-mode + restart sections skipped)")
-        probe(Client(port, token), strict=False)
+              "(strict-mode + restart sections skipped; session "
+              "freshness is unseen-in-this-run only, pre-existing "
+              "store history is not visible in URL mode)")
+        url_cli = Client(port, token)
+        probe(url_cli, strict=False, history_complete=False)
+        print("OBSERVED-SESSIONS "
+              + ",".join(sorted(url_cli.issued)))
         if CHECKS[0] != EXPECTED_PROBE_CHECKS:
             FAILURES.append(
                 f"assertion floor: {CHECKS[0]} != "

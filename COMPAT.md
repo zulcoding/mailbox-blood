@@ -110,7 +110,11 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   duplicate parameter, whitespace around `=`, or an
   unterminated quoted value is **415** with no session issued
   or appended, while a quoted comma/semicolon parameter
-  (`note="a,b;c"`) is data and stays valid.
+  (`note="a,b;c"`) is data and stays valid. Only SP/HTAB count
+  as HTTP OWS around the separator (server and response
+  validators alike): an NBSP there is malformed, never trimmed
+  away, and parameter/media tokens are validated before ASCII
+  case folding.
 - **Origin** (DNS-rebinding defence): absent Origin (non-browser
   client) allowed; present Origin must be loopback
   (`127.0.0.1`/`localhost`/`[::1]`, any port, http/https) or an
@@ -203,14 +207,14 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **337 checks** at this head (130 default + 130
-strict + 13 harness self-tests + 7 occupied-port identity + 8
+Binary mode is **348 checks** at this head (132 default + 132
+strict + 16 harness self-tests + 8 occupied-port identity + 10
 restart persistence + 22 session-store
 failure/corruption/inconsistent-history/batch + 3 opaque-Origin
-allowlist-override + 23
+allowlist-override + 24
 URL-mode validation/token/replacement + 1 assertion floor; the
 probe prints its own exact count,
-`RESULT ALL PASS (337 checks)`, and literal floor constants
+`RESULT ALL PASS (348 checks)`, and literal floor constants
 (`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
 the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any
@@ -252,16 +256,34 @@ negotiated version in body and singleton header, required
 `capabilities`/`serverInfo` on every success path, singleton
 fresh session id against the complete issued history
 (terminated and seeded ids included) with the returned id
-proven usable, singleton complete `application/json`
-response media type, central rejected-initialize validation
-(status, media, exact id, error code, no `result`, no
-issuance; transport refusals separate), always on the
-current response body, fixture initializations included).
+proven usable on EVERY successful initialize path — shared
+probe, startup identity (exact recorded version + ping under
+the advertised version), restart initial/sibling/final
+re-initialize, store fixtures, and every regression fixture
+including unsupported-version fallback and
+re-initialize-without-id — by a ping whose result is exactly
+the empty object with singleton JSON media, singleton
+complete `application/json` response media type (also on
+session-bound tool post/read responses), central
+rejected-initialize validation (status, media, exact id,
+error code, no `result`, no issuance; transport refusals
+separate), always on the current response body. All response
+JSON is decoded rejecting duplicate members at any nesting
+(envelopes, nested error/result, tool-result text, ghost
+inbox), and media-type parsing on server and validators
+treats only SP/HTAB as HTTP OWS — an NBSP before a parameter
+is malformed (415 request / rejected response), tokens are
+validated before ASCII case folding. Restart persistence
+carries a live sibling across the second restart and compares
+the session sidecar prefix, so tombstone persistence cannot
+be confused with complete history loss.
 Startup distinguishes retryable listener-acquisition failure
 (before ownership, nothing sent) from protocol failure after
 ownership (healthz/identity initialize/session recording),
 which is never retried against the already-mutated store —
-a first-response-only invalid initialize fails startup. The
+a first-response-only invalid initialize fails startup, as
+does a startup record whose recorded version was rewritten
+away from the negotiated version. The
 notification 202 body is asserted exactly empty, tool results
 require `isError` exactly false, the session-bound post uses
 a unique per-run marker (stale inbox evidence cannot confirm
@@ -279,11 +301,17 @@ scheme/host/path, path parameters (`/mcp;tenant=staging`), empty
 or non-empty query/fragment, userinfo, or missing/non-canonical
 port is rejected before any request is sent (negative fixtures
 aim at a counting listener proving zero connections, plus
-byte-identical files) — runs the 130
+byte-identical files) — runs the 132
 default-mode checks only, uses its CLI token for raw fixtures
 too, and the parent credits the sub-run only when it reports
 exactly the independent expected assertion count (a
-zero/shortened sub-run fails).
+zero/shortened sub-run fails). Standalone URL mode cannot see
+pre-existing store history, so its freshness claim is only
+"unseen earlier in this run" (labeled as such); in binary
+mode the parent additionally proves the sub-run's observed
+session ids are exactly the ids created in the sidecar during
+that run, so substituting a pre-existing live or recycled id
+fails even though it would ping successfully.
 
 ## What a real-client proof would take (Rizky gate)
 
