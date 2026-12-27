@@ -1321,6 +1321,61 @@ fn accept_allows(accept: HeaderValues, media: str) -> bool {
     !malformed_any && best_spec >= 0 && best_positive && !best_refused
 }
 
+// Singleton Content-Type must be ONE complete media type:
+// application/json with only well-formed parameters. Discarding
+// everything after the first ";" accepted a list such as
+// "application/json; charset=utf-8, text/plain" and appended a
+// session. Split parameters quote-aware (a quoted comma/semicolon
+// inside a parameter value is data, not a separator), then require
+// every non-empty parameter slot to be name=value with a token
+// name (no whitespace around "=", no duplicates) and a token or
+// well-formed quoted-string value; an unquoted comma therefore
+// fails the value check. Empty parameter slots stay grammatical,
+// matching the Accept parser.
+fn json_content_type_ok(ct: str) -> bool {
+    let (split_ok, parts) = split_quoted(ct.clone(), 59)
+    if !split_ok {
+        return false
+    }
+    if lower_ascii(parts[0].trim().clone()) != "application/json" {
+        return false
+    }
+    let seen_names: Vec<str> = []
+    let p: u64 = 1
+    while p < parts.len() {
+        let seg = parts[p].trim().clone()
+        if seg.len() == 0 {
+            p += 1
+            continue
+        }
+        let eq: i64 = -1
+        let j: u64 = 0
+        while j < seg.len() {
+            if seg.byte(j) == 61 {
+                eq = j.to_i64()
+                break
+            }
+            j += 1
+        }
+        if eq < 0 {
+            return false
+        }
+        let name = lower_ascii(seg[0..eq.to_u64()].clone())
+        let value = seg[(eq + 1).to_u64()..seg.len()].clone()
+        if !valid_token(name.clone()) || !valid_param_value(value) {
+            return false
+        }
+        for seen in seen_names {
+            if seen == name {
+                return false
+            }
+        }
+        seen_names.push(name)
+        p += 1
+    }
+    true
+}
+
 // Origin validation (DNS-rebinding defence, spec MUST): absent
 // Origin = non-browser client, allowed. Present Origin must be a
 // loopback origin or an exact entry of MAILBOX_BLOOD_ALLOWED_ORIGINS
@@ -1431,8 +1486,7 @@ fn post_accept_ct_refusal(req: http.Request, cors: str)
     let ct_h = header_values(req, "Content-Type")
     if ct_h.present {
         let ct = single_header(ct_h) ?? return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors.clone()))
-        let media = lower_ascii(ct.split(";")[0].trim().clone())
-        if media != "application/json" {
+        if !json_content_type_ok(ct) {
             return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors))
         }
     }

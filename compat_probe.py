@@ -70,8 +70,8 @@ CHECKS = [0]
 # drops the URL sub-run below EXPECTED_PROBE_CHECKS and the binary
 # run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_PROBE_CHECKS = 120
-EXPECTED_TOTAL_CHECKS = 313
+EXPECTED_PROBE_CHECKS = 130
+EXPECTED_TOTAL_CHECKS = 337
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -163,56 +163,208 @@ def json_id_equal(actual, expected):
     return type(actual) is type(expected) and actual == expected
 
 
-def json_media_ok(headers):
-    """Singleton application/json response media type (parameters
-    allowed). A nonempty JSON body advertised as text/plain is a
-    representation a real client may reject; bodyless 202/204
-    responses are asserted separately and never pass through here."""
-    if headers.count("content-type") != 1:
+_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+
+
+def _split_quoted(value, delim):
+    """Split on delim outside a quoted-string (quoted-pair aware);
+    None on an unterminated quote, so a quoted comma/semicolon in
+    a parameter value never invents a list element or parameter."""
+    parts, start, in_quote, escaped = [], 0, False, False
+    for i, ch in enumerate(value):
+        if escaped:
+            escaped = False
+        elif in_quote and ch == "\\":
+            escaped = True
+        elif ch == '"':
+            in_quote = not in_quote
+        elif not in_quote and ch == delim:
+            parts.append(value[start:i])
+            start = i + 1
+    if in_quote:
+        return None
+    parts.append(value[start:])
+    return parts
+
+
+def _valid_param_value(value):
+    """Token or well-formed quoted-string (qdtext/quoted-pair)."""
+    if _TOKEN_RE.fullmatch(value):
+        return True
+    if len(value) < 2 or value[0] != '"' or value[-1] != '"':
         return False
-    media = headers.get("content-type", "").split(";")[0].strip().lower()
-    return media == "application/json"
+    i = 1
+    while i + 1 < len(value):
+        ch = value[i]
+        if ch == "\\":
+            i += 1
+            if i + 1 >= len(value):
+                return False
+            e = ord(value[i])
+            if not (e in (9, 32) or 33 <= e <= 126 or e >= 128):
+                return False
+        else:
+            b = ord(ch)
+            if not (b in (9, 32, 33) or 35 <= b <= 91
+                    or 93 <= b <= 126 or b >= 128):
+                return False
+        i += 1
+    return True
+
+
+def parse_media_type(value):
+    """One complete media type -> lowercased type/subtype, or None.
+
+    The whole field is parsed, never just the part before the
+    first ";": an unquoted list separator (``application/json;
+    charset=utf-8, text/plain``), a bare/duplicate parameter,
+    whitespace around "=", or an unterminated quoted value is
+    malformed, while a quoted comma/semicolon stays data. Empty
+    parameter slots are grammatical, matching the Accept parser
+    and the server."""
+    if not isinstance(value, str):
+        return None
+    parts = _split_quoted(value, ";")
+    if parts is None:
+        return None
+    media = parts[0].strip().lower()
+    halves = media.split("/")
+    if len(halves) != 2 or not all(
+            _TOKEN_RE.fullmatch(h) for h in halves):
+        return None
+    seen = set()
+    for raw in parts[1:]:
+        seg = raw.strip()
+        if not seg:
+            continue
+        name, eq, pvalue = seg.partition("=")
+        name = name.lower()
+        if not eq or not _TOKEN_RE.fullmatch(name) \
+                or not _valid_param_value(pvalue) or name in seen:
+            return None
+        seen.add(name)
+    return media
+
+
+def json_media_ok(headers):
+    """Singleton application/json media type, complete-field
+    parsed (see parse_media_type); bodyless 202/204 responses
+    are asserted separately and never pass through here."""
+    return (headers.count("content-type") == 1
+            and parse_media_type(headers.get("content-type", ""))
+            == "application/json")
+
+
+def jsonrpc_error_ok(resp, rid, code):
+    """Exact JSON-RPC error envelope: only jsonrpc/id/error,
+    exact id JSON type, error object with exactly an integer
+    code and a string message. A simultaneous result member, a
+    success envelope, or a float/bool id all fail."""
+    if not isinstance(resp, dict) \
+            or set(resp) != {"jsonrpc", "id", "error"}:
+        return False
+    error = resp.get("error")
+    return (resp.get("jsonrpc") == "2.0"
+            and json_id_equal(resp.get("id"), rid)
+            and isinstance(error, dict)
+            and set(error) == {"code", "message"}
+            and type(error.get("code")) is int
+            and error.get("code") == code
+            and isinstance(error.get("message"), str)
+            and error.get("message") != "")
+
+
+def jsonrpc_result_ok(resp, rid):
+    """Exact JSON-RPC success envelope (no simultaneous error)."""
+    return (isinstance(resp, dict)
+            and set(resp) == {"jsonrpc", "id", "result"}
+            and resp.get("jsonrpc") == "2.0"
+            and json_id_equal(resp.get("id"), rid))
 
 
 def tool_result_ok(resp, rid=1):
-    """Successful MCP tool call: correlated id, result object, and
-    isError exactly False (absent/true both fail: a client
-    honouring tool-error semantics would see failure)."""
-    if not isinstance(resp, dict):
+    """Successful MCP tool call: exact success envelope (no
+    simultaneous error), correlated id, result object with a
+    text content item, and isError exactly False (absent/true
+    both fail: a client honouring tool-error semantics would
+    see failure)."""
+    if not jsonrpc_result_ok(resp, rid):
         return False
     result = resp.get("result")
-    return (resp.get("jsonrpc") == "2.0"
-            and json_id_equal(resp.get("id"), rid)
-            and "error" not in resp
-            and isinstance(result, dict)
-            and result.get("isError") is False)
+    if not isinstance(result, dict) or result.get("isError") is not False:
+        return False
+    content = result.get("content")
+    return (isinstance(content, list) and len(content) >= 1
+            and isinstance(content[0], dict)
+            and content[0].get("type") == "text"
+            and isinstance(content[0].get("text"), str))
+
+
+def message_record_ok(record, sender, recipient, subject, body):
+    """Exact posted/inbox record with strict field TYPES: Python
+    True == 1 and 0 == False, so ordinary equality lets a
+    type-confused inbox entry confirm a post. Every field must
+    have its exact JSON type and value."""
+    return (isinstance(record, dict)
+            and set(record) == {"id", "sender", "recipient",
+                                "subject", "body", "acked"}
+            and type(record.get("id")) is int and record["id"] >= 1
+            and type(record.get("sender")) is str
+            and record["sender"] == sender
+            and type(record.get("recipient")) is str
+            and record["recipient"] == recipient
+            and type(record.get("subject")) is str
+            and record["subject"] == subject
+            and type(record.get("body")) is str
+            and record["body"] == body
+            and record.get("acked") is False)
 
 
 def initialize_reply_ok(status, headers, resp, rid, negotiated,
                         before=None):
-    """Exact successful-initialize assertion: status, JSON-RPC
-    correlation id (exact JSON type), negotiated version in BOTH
-    body and singleton protocol header, singleton well-formed
-    session id, singleton application/json media type, fresh
-    against `before` when given. A wrong id/version/header must
-    fail here, not slip past a subject-only check."""
-    if status != 200 or not isinstance(resp, dict):
+    """Exact successful-initialize assertion: status, mutually
+    exclusive success envelope (only jsonrpc/id/result),
+    correlation id (exact JSON type), negotiated version in
+    BOTH body and singleton protocol header, required
+    capabilities (with tools) and serverInfo (name + version)
+    on EVERY success path, singleton well-formed session id,
+    singleton complete application/json media type, fresh
+    against `before` when given."""
+    if status != 200 or not jsonrpc_result_ok(resp, rid):
         return False
     result = resp.get("result")
     if not isinstance(result, dict):
         return False
+    capabilities = result.get("capabilities")
+    server_info = result.get("serverInfo")
     sid = headers.get("mcp-session-id", "")
-    return (resp.get("jsonrpc") == "2.0"
-            and json_id_equal(resp.get("id"), rid)
-            and "error" not in resp
-            and json_media_ok(headers)
+    return (json_media_ok(headers)
             and result.get("protocolVersion") == negotiated
+            and isinstance(capabilities, dict)
+            and isinstance(capabilities.get("tools"), dict)
+            and isinstance(server_info, dict)
+            and server_info.get("name") == "mailbox-blood"
+            and type(server_info.get("version")) is str
+            and server_info["version"] != ""
             and headers.count("mcp-protocol-version") == 1
             and headers.get("mcp-protocol-version") == negotiated
             and headers.count("mcp-session-id") == 1
             and valid_sid(sid)
             and (before is None or sid not in before))
 
+
+def rejected_initialize_ok(status, headers, resp, rid,
+                           expected_status, code):
+    """Central rejected-initialize assertion for JSON-RPC error
+    replies: exact HTTP status, singleton complete JSON media
+    type, exact error envelope (jsonrpc, exact id type, error
+    code, NO result member), and no session/protocol issuance.
+    Transport-only refusals (401/403/404/400/406/415) are
+    asserted separately and never pass through here."""
+    return (status == expected_status
+            and json_media_ok(headers)
+            and no_issuance_ok(headers)
+            and jsonrpc_error_ok(resp, rid, code))
 
 def no_issuance_ok(headers):
     """Rejected initialize: no session id, no protocol header."""
@@ -377,10 +529,23 @@ def probe(cli, strict=False):
         before = set(cli.issued)
         status, hh, resp = cli.initialize(version, headers=headers)
         new_sid = hh.get("mcp-session-id", "")
+        # The returned id must actually be usable, not merely
+        # well-formed/fresh-looking: ping under it (a recycled
+        # terminated id would 404 here even if a freshness set
+        # somewhere omitted it).
+        usable = False
+        if valid_sid(new_sid):
+            p_status, p_h, p_resp = cli.rpc(
+                "ping", headers=session_headers(
+                    new_sid, negotiated_version(version)))
+            usable = (p_status == 200 and json_media_ok(p_h)
+                      and jsonrpc_result_ok(p_resp, 1))
         check(f"[{tag}] {label} issues fresh well-formed session id "
-              "+ exact initialize reply (id, negotiated body/header)",
+              "+ exact initialize reply (id, negotiated body/header) "
+              "+ returned id usable",
               initialize_reply_ok(status, hh, resp, 1,
-                                  negotiated_version(version), before),
+                                  negotiated_version(version), before)
+              and usable,
               f"{status} {new_sid} {json.dumps(resp)[:140]}")
         return status, hh, resp, new_sid
 
@@ -443,21 +608,14 @@ def probe(cli, strict=False):
     status, h4, resp = cli.rpc("initialize", {"capabilities": {}},
                                rid="init-no-version")
     check(f"[{tag}] initialize without protocolVersion -32602, no session",
-          status == 200
-          and resp.get("error", {}).get("code") == -32602
-          and json_id_equal(resp.get("id"), "init-no-version")
-          and resp.get("jsonrpc") == "2.0" and no_issuance_ok(h4)
-          and json_media_ok(h4),
+          rejected_initialize_ok(status, h4, resp, "init-no-version",
+                                 200, -32602),
           json.dumps(resp)[:140])
     status, h4, resp = cli.rpc("initialize", {"protocolVersion": 20250618},
                                rid=77)
     check(f"[{tag}] initialize protocolVersion non-string -32602, "
           "no session issued",
-          status == 200
-          and resp.get("error", {}).get("code") == -32602
-          and json_id_equal(resp.get("id"), 77)
-          and resp.get("jsonrpc") == "2.0"
-          and no_issuance_ok(h4) and json_media_ok(h4),
+          rejected_initialize_ok(status, h4, resp, 77, 200, -32602),
           json.dumps(resp)[:140])
 
     # --- session lifecycle ---
@@ -468,15 +626,24 @@ def probe(cli, strict=False):
     check(f"[{tag}] notifications/initialized with session 202, "
           "exactly empty body",
           status == 202 and data == "", f"{status} {data[:40]!r}")
-    status, _, resp = cli.rpc("tools/list", headers=session_headers(sid))
+    status, h_list, resp = cli.rpc("tools/list",
+                                   headers=session_headers(sid))
     names = [t["name"] for t in resp["result"]["tools"]]
     check(f"[{tag}] tools/list with session + protocol header",
-          status == 200 and names == ["post_message", "read_inbox",
-                                      "list", "ack_message"], str(names))
+          status == 200 and json_media_ok(h_list)
+          and jsonrpc_result_ok(resp, 1)
+          and names == ["post_message", "read_inbox",
+                        "list", "ack_message"], str(names))
+    # Unique per-run marker: a stale message from an earlier run
+    # against the same dummy (URL mode especially) can never
+    # satisfy this run's confirmation.
+    marker = secrets.token_hex(8)
+    subject = f"compat-{tag}-{marker}"
+    body_text = f"b-{marker}"
     status, _, resp = cli.rpc("tools/call", {
         "name": "post_message",
         "arguments": {"sender": "probe", "recipient": "bob",
-                      "subject": f"compat-{tag}", "body": "b"}},
+                      "subject": subject, "body": body_text}},
         headers=session_headers(sid))
     posted = json.loads(resp["result"]["content"][0]["text"])
     status_r, _, resp_r = cli.rpc("tools/call", {
@@ -485,21 +652,20 @@ def probe(cli, strict=False):
         headers=session_headers(sid))
     inbox = json.loads(resp_r["result"]["content"][0]["text"])
     in_bob = [m for m in inbox["messages"]
-              if m.get("id") == posted.get("id")]
+              if isinstance(m, dict)
+              and type(m.get("id")) is int
+              and m.get("id") == posted.get("id")
+              and m.get("subject") == subject]
     check(f"[{tag}] tools/call post with session: exact sender/"
           "recipient/subject/body/id, confirmed in bob inbox",
           status == 200 and tool_result_ok(resp)
           and status_r == 200 and tool_result_ok(resp_r)
-          and set(posted) == {"id", "sender", "recipient", "subject",
-                              "body", "acked"}
-          and isinstance(posted["id"], int)
-          and not isinstance(posted["id"], bool) and posted["id"] >= 1
-          and posted["sender"] == "probe"
-          and posted["recipient"] == "bob"
-          and posted["subject"] == f"compat-{tag}"
-          and posted["body"] == "b" and posted["acked"] is False
+          and message_record_ok(posted, "probe", "bob",
+                                subject, body_text)
           and len(in_bob) == 1
-          and in_bob[0] == posted,
+          and message_record_ok(in_bob[0], "probe", "bob",
+                                subject, body_text)
+          and in_bob[0]["id"] == posted["id"],
           json.dumps(posted))
 
     status, _, _ = cli.rpc("tools/list",
@@ -526,13 +692,14 @@ def probe(cli, strict=False):
           f"{status} {live_reinit_sid}")
 
     # missing session: strict 400, default legacy-allow
-    status, _, resp = cli.rpc("tools/list")
+    status, h_missing, resp = cli.rpc("tools/list")
     if strict:
         check(f"[{tag}] missing session 400 (strict)",
               status == 400, str(status))
     else:
         check(f"[{tag}] missing session allowed (legacy stateless)",
-              status == 200 and "result" in resp, str(status))
+              status == 200 and json_media_ok(h_missing)
+              and jsonrpc_result_ok(resp, 1), str(status))
 
     # --- MCP-Protocol-Version header ---
     status, _, _ = cli.rpc("tools/list", headers={
@@ -691,6 +858,43 @@ def probe(cli, strict=False):
                             headers={**session_headers(sid),
                                      "Content-Type": "application/json; charset=utf-8"})
     check(f"[{tag}] Content-Type with charset ok", status == 200, str(status))
+    # Singleton Content-Type is ONE complete media type: an
+    # unquoted list separator or malformed parameter is 415
+    # (never "first segment wins"), a quoted comma is data.
+    for ct_value, want, label in (
+            ("application/json; charset=utf-8, text/plain", 415,
+             "unquoted list after parameter"),
+            ("application/json, text/plain", 415, "bare list"),
+            ("application/json; charset", 415, "bare parameter"),
+            ("application/json; charset =utf-8", 415,
+             "whitespace before ="),
+            ("application/json; charset= utf-8", 415,
+             "whitespace after ="),
+            ('application/json; charset="utf-8', 415,
+             "unterminated quoted parameter"),
+            ("application/json; charset=utf-8; charset=utf-8", 415,
+             "duplicate parameter"),
+            ('application/json; note="a,b;c"', 200,
+             "quoted comma/semicolon parameter"),
+            ("Application/JSON; Charset=UTF-8", 200,
+             "case-insensitive media/parameter")):
+        status, _, _ = cli.call(
+            "POST",
+            raw_body='{"jsonrpc":"2.0","id":1,"method":"ping"}',
+            headers={**session_headers(sid),
+                     "Content-Type": ct_value})
+        check(f"[{tag}] Content-Type {label} {want}",
+              status == want, f"{status} {ct_value}")
+    # Malformed singleton on initialize: 415, nothing issued
+    # (session-file non-append is asserted in regression/store
+    # sections where the file is known).
+    status, h_ct, _ = cli.initialize(
+        "2025-06-18",
+        headers={"Content-Type":
+                 "application/json; charset=utf-8, text/plain"})
+    check(f"[{tag}] initialize malformed singleton Content-Type "
+          "415, none issued",
+          status == 415 and no_issuance_ok(h_ct), str(status))
 
     # --- Origin ---
     status, h6, _ = cli.rpc("tools/list", headers={
@@ -968,6 +1172,21 @@ def _stop_live_spawned():
 atexit.register(_stop_live_spawned)
 
 
+class _RetryableSpawn(RuntimeError):
+    """Listener-acquisition failure BEFORE ownership was proven
+    (bind race, occupier, child never owned the port): nothing
+    was sent, so retrying on a new port cannot conceal a
+    protocol defect."""
+
+
+class _ProtocolSpawn(RuntimeError):
+    """Failure AFTER listener ownership was proven (healthz,
+    identity initialize, session recording): the verified
+    instance answered wrongly. Never retried -- a retry against
+    the same already-mutated store could make a deterministic
+    first-response defect disappear."""
+
+
 class Spawned:
     """Disposable dummy instance on a free loopback port.
 
@@ -1064,10 +1283,13 @@ class Spawned:
             try:
                 self._wait_identity()
                 return
-            except BaseException as err:  # bind race / dead child / Ctrl-C
+            except BaseException as err:
                 self._kill()
-                if not isinstance(err, Exception):
-                    raise  # KeyboardInterrupt/SystemExit: no retry
+                if not isinstance(err, _RetryableSpawn):
+                    # Protocol failure after ownership, or
+                    # KeyboardInterrupt/SystemExit: propagate,
+                    # never retry against the mutated store.
+                    raise
                 last_err = err
         raise RuntimeError(f"could not spawn own instance: {last_err}")
 
@@ -1076,7 +1298,7 @@ class Spawned:
         deadline = time.time() + 10
         while True:
             if self.proc.poll() is not None:
-                raise RuntimeError(
+                raise _RetryableSpawn(
                     f"child exited rc={self.proc.returncode} "
                     f"(port {self.port} occupied?)")
             listeners = _listener_inodes(self.port)
@@ -1084,11 +1306,11 @@ class Spawned:
             if len(listeners) == 1 and owned:
                 break
             if owned:
-                raise RuntimeError(
+                raise _RetryableSpawn(
                     f"multiple listeners on port {self.port}; "
                     "cannot prove sole ownership")
             if time.time() >= deadline:
-                raise RuntimeError(
+                raise _RetryableSpawn(
                     f"child never owned listener on {self.port} "
                     "(no request was sent)")
             time.sleep(0.02)
@@ -1097,14 +1319,15 @@ class Spawned:
         deadline = time.time() + 10
         while True:
             if self.proc.poll() is not None:
-                raise RuntimeError(
+                raise _ProtocolSpawn(
                     f"child exited rc={self.proc.returncode} after bind")
             try:
                 status, _, body = cli.call("GET", "/healthz", token=None)
-            except OSError:
+            except OSError as err:
                 if time.time() >= deadline:
-                    raise RuntimeError(
-                        f"server on {self.port} did not answer healthz")
+                    raise _ProtocolSpawn(
+                        f"server on {self.port} did not answer "
+                        f"healthz: {err}")
                 time.sleep(0.05)
                 continue
             try:
@@ -1113,36 +1336,41 @@ class Spawned:
                 health = {}
             if status != 200 or health.get("service") != "mailbox-blood" \
                     or health.get("status") != "ok":
-                raise RuntimeError(f"unexpected /healthz {status} {body[:80]}")
+                raise _ProtocolSpawn(
+                    f"unexpected /healthz {status} {body[:80]}")
             break
         # Phase 3: re-verify ownership immediately before the first
         # state-changing request, then identity via own .sessions.
         if not _owns_listener(self.proc, self.port):
-            raise RuntimeError("listener ownership lost before initialize")
+            raise _ProtocolSpawn(
+                "listener ownership lost before initialize")
         before = set(self.issued_ids)
-        status, h, resp = cli.initialize("2025-06-18")
+        try:
+            status, h, resp = cli.initialize("2025-06-18")
+        except OSError as err:
+            raise _ProtocolSpawn(f"identity initialize failed: {err}")
         sid = h.get("mcp-session-id", "")
-        if not initialize_reply_ok(status, h, resp, 1, "2025-06-18"):
-            raise RuntimeError(
+        if not initialize_reply_ok(status, h, resp, 1, "2025-06-18",
+                                   before):
+            # Includes re-issuing an id from the complete prior
+            # history: a protocol failure, never retried/recorded
+            # away against the mutated store.
+            raise _ProtocolSpawn(
                 f"identity initialize {status} sid={sid!r} "
                 f"resp={json.dumps(resp)[:140]}")
-        if sid in before:
-            # Record, do not retry: retrying would mask a server
-            # that re-issues an id; freshness checks assert this
-            # list stays empty.
-            self.issued_duplicates.append(sid)
         try:
             with open(self.data + ".sessions") as f:
                 recorded = f.read().splitlines()
         except OSError:
             recorded = []
         if not any(line.split(" ")[0] == f"+{sid}" for line in recorded):
-            raise RuntimeError(
+            raise _ProtocolSpawn(
                 "port answered by an unrelated instance "
                 "(session not in own .sessions file)")
         if self.proc.poll() is not None or not _owns_listener(
                 self.proc, self.port):
-            raise RuntimeError("child/ownership lost after identity check")
+            raise _ProtocolSpawn(
+                "child/ownership lost after identity check")
 
     def _kill(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -1311,6 +1539,33 @@ def identity_probe(binary):
               and captured2["proc"].poll() is not None
               and all(srv.proc is not captured2["proc"]
                       for srv in _LIVE_SPAWNED))
+        # First-response-only protocol mutation: corrupt ONLY the
+        # first identity initialize reply (integer id 1 -> boolean
+        # true) after the session was recorded. Startup must fail
+        # immediately, NOT retry against the mutated store where
+        # the defect would no longer trigger.
+        real_initialize = Client.initialize
+        init_calls = [0]
+
+        def first_response_mutant(self, *args, **kwargs):
+            status, hh, resp = real_initialize(self, *args, **kwargs)
+            init_calls[0] += 1
+            if init_calls[0] == 1 and isinstance(resp, dict):
+                resp = dict(resp, id=True)
+            return status, hh, resp
+
+        Client.initialize = first_response_mutant
+        try:
+            Spawned(binary, strict=False)
+            mutant_raised = False
+        except _ProtocolSpawn:
+            mutant_raised = True
+        finally:
+            Client.initialize = real_initialize
+        check("[identity] first-response invalid initialize fails "
+              "startup, no retry conceals it",
+              mutant_raised and init_calls[0] == 1,
+              f"raised={mutant_raised} init_calls={init_calls[0]}")
     finally:
         occupier.stop()
 
@@ -1332,10 +1587,13 @@ def persistence_probe(binary):
               "+ exact initialize reply",
               initialize_reply_ok(status, h, resp, 1, "2025-06-18",
                                   before), sid)
+        marker = secrets.token_hex(8)
+        subject = f"persist-restart-{marker}"
+        body_text = f"b-{marker}"
         post_status, _, resp = cli.rpc("tools/call", {
             "name": "post_message",
             "arguments": {"sender": "probe", "recipient": "bob",
-                          "subject": "persist-restart", "body": "b"}},
+                          "subject": subject, "body": body_text}},
             headers=session_headers(sid))
         assert post_status == 200 and tool_result_ok(resp), resp
         posted = json.loads(resp["result"]["content"][0]["text"])
@@ -1347,24 +1605,30 @@ def persistence_probe(binary):
               and not srv.issued_duplicates,
               f"history={len(history_before)}->{len(issued)} "
               f"dup={srv.issued_duplicates}")
-        status, _, resp = cli.rpc("tools/list",
+        status, h, resp = cli.rpc("tools/list",
                                   headers=session_headers(sid))
         check("[restart] session survives restart",
-              status == 200 and "result" in resp, str(status))
+              status == 200 and json_media_ok(h)
+              and jsonrpc_result_ok(resp, 1), str(status))
         status, _, resp = cli.rpc("tools/call", {
             "name": "read_inbox",
             "arguments": {"recipient": "bob", "limit": 10}},
             headers=session_headers(sid))
         inbox = json.loads(resp["result"]["content"][0]["text"])
+        in_bob = [m for m in inbox["messages"]
+                  if isinstance(m, dict)
+                  and type(m.get("id")) is int
+                  and m.get("id") == posted.get("id")
+                  and m.get("subject") == subject]
         check("[restart] message survives restart: exact record "
               "in bob inbox",
               status == 200 and tool_result_ok(resp)
-              and posted.get("sender") == "probe"
-              and posted.get("recipient") == "bob"
-              and posted.get("subject") == "persist-restart"
-              and posted.get("body") == "b"
-              and [m for m in inbox["messages"]
-                   if m.get("id") == posted.get("id")] == [posted],
+              and message_record_ok(posted, "probe", "bob",
+                                    subject, body_text)
+              and len(in_bob) == 1
+              and message_record_ok(in_bob[0], "probe", "bob",
+                                    subject, body_text)
+              and in_bob[0]["id"] == posted["id"],
               json.dumps(inbox)[:160])
         status, _, _ = cli.call("DELETE", headers={
             **session_headers(sid), "Accept": "application/json"})
@@ -1413,19 +1677,19 @@ def store_failure_probe(binary):
         os.unlink(sessions)
         os.mkdir(sessions)  # read_text on a directory fails
         try:
-            status, _, resp = cli.rpc(
+            status, h, resp = cli.rpc(
                 "ping", headers=session_headers(sid), rid="ping-23")
             check("[store] ping unreadable store 500/-32603, "
                   "id preserved (not 404/null)",
-                  status == 500
-                  and resp.get("error", {}).get("code") == -32603
-                  and resp.get("id") == "ping-23",
+                  status == 500 and json_media_ok(h)
+                  and jsonrpc_error_ok(resp, "ping-23", -32603),
                   f"{status} {json.dumps(resp)[:120]}")
-            status, _, resp = cli.rpc(
+            status, h, resp = cli.rpc(
                 "tools/list",
                 headers=session_headers("mb-" + "4" * 32), rid=42)
             check("[store] unknown id + broken store 500, id preserved",
-                  status == 500 and resp.get("id") == 42, str(status))
+                  status == 500 and json_media_ok(h)
+                  and jsonrpc_error_ok(resp, 42, -32603), str(status))
             status, _, _ = cli.call(
                 "DELETE", headers=session_headers(sid))
             check("[store] DELETE with broken store 500 (not 404)",
@@ -1435,14 +1699,13 @@ def store_failure_probe(binary):
                 rid="init-live")
             check("[store] initialize live id + broken store 500, "
                   "id preserved, none issued",
-                  status == 500 and no_issuance_ok(h)
-                  and resp.get("id") == "init-live", str(status))
+                  rejected_initialize_ok(status, h, resp, "init-live",
+                                         500, -32603), str(status))
             status, h, resp = cli.initialize("2025-06-18", rid=42)
             check("[store] initialize without id + broken store "
                   "500/-32603, id preserved, none issued",
-                  status == 500 and no_issuance_ok(h)
-                  and resp.get("error", {}).get("code") == -32603
-                  and resp.get("id") == 42,
+                  rejected_initialize_ok(status, h, resp, 42,
+                                         500, -32603),
                   f"{status} {json.dumps(resp)[:120]}")
             # Supported legacy batch: per-element -32603 with each
             # identifiable id preserved, notification element gets
@@ -1455,15 +1718,18 @@ def store_failure_probe(binary):
             batch = json.loads(data) if data else None
             check("[store] batch broken store 500 array, per-request "
                   "ids preserved, notification no entry",
-                  status == 500 and isinstance(batch, list)
-                  and [r.get("id") for r in batch] == ["r5-1", 42]
-                  and all(r.get("error", {}).get("code") == -32603
-                          and r.get("jsonrpc") == "2.0" for r in batch)
+                  status == 500 and json_media_ok(h)
+                  and isinstance(batch, list) and len(batch) == 2
+                  and jsonrpc_error_ok(batch[0], "r5-1", -32603)
+                  and jsonrpc_error_ok(batch[1], 42, -32603)
                   and no_issuance_ok(h),
                   f"{status} {data[:160]}")
             # All-notification batch: 202, empty body, and the
             # post notification must NOT execute against the
-            # unvalidated session (ghost inbox stays empty below).
+            # unvalidated session (ghost inbox + message file
+            # byte-identical below).
+            with open(srv.data, "rb") as f:
+                messages_before = f.read()
             status, h, data = cli.call("POST", body=[
                 {"jsonrpc": "2.0", "method": "tools/call",
                  "params": {"name": "post_message",
@@ -1481,28 +1747,37 @@ def store_failure_probe(binary):
             os.rmdir(sessions)
             with open(sessions, "wb") as f:
                 f.write(saved)
-        status, _, resp = cli.rpc("ping", headers=session_headers(sid))
+        status, h, resp = cli.rpc("ping", headers=session_headers(sid))
         check("[store] same session works after store recovery",
-              status == 200 and "result" in resp, str(status))
-        status, _, data = cli.call("POST", body=[
+              status == 200 and json_media_ok(h)
+              and jsonrpc_result_ok(resp, 1), str(status))
+        status, h_batch, data = cli.call("POST", body=[
             {"jsonrpc": "2.0", "id": "r5-1", "method": "ping"},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 42, "method": "ping"},
         ], headers=session_headers(sid))
         batch = json.loads(data) if data else None
-        _, _, resp = cli.rpc("tools/call", {
+        # The confirming read's OWN HTTP status: a 500 carrying a
+        # successful-looking payload must not prove recovery.
+        read_status, h_read, resp = cli.rpc("tools/call", {
             "name": "read_inbox",
             "arguments": {"recipient": "store-ghost", "limit": 10}},
             headers=session_headers(sid))
         ghost = json.loads(resp["result"]["content"][0]["text"])
+        with open(srv.data, "rb") as f:
+            messages_after = f.read()
         check("[store] batch healthy after recovery (ids correlated); "
               "broken-store notification post never executed",
-              status == 200 and tool_result_ok(resp)
-              and isinstance(batch, list)
-              and [r.get("id") for r in batch] == ["r5-1", 42]
-              and all("result" in r for r in batch)
-              and ghost["messages"] == [],
-              f"{status} {data[:120]} ghost={ghost}")
+              status == 200 and json_media_ok(h_batch)
+              and read_status == 200 and json_media_ok(h_read)
+              and tool_result_ok(resp)
+              and isinstance(batch, list) and len(batch) == 2
+              and jsonrpc_result_ok(batch[0], "r5-1")
+              and jsonrpc_result_ok(batch[1], 42)
+              and ghost == {"messages": []}
+              and messages_after == messages_before,
+              f"batch={status} read={read_status} {data[:120]} "
+              f"ghost={ghost}")
         # Truncated tombstone: terminating then shortening the
         # tombstone id by one char must NOT resurrect the session.
         status, _, _ = cli.call("DELETE", headers=session_headers(sid))
@@ -1513,20 +1788,19 @@ def store_failure_probe(binary):
         assert terminated.endswith(b"\n")
         with open(sessions, "wb") as f:
             f.write(terminated[:-2] + b"\n")  # drop last id char
-        status, _, resp = cli.rpc(
+        status, h, resp = cli.rpc(
             "ping", headers=session_headers(sid), rid="ping-23")
         check("[store] truncated tombstone ping 500/-32603, "
               "id preserved (not resurrected 200)",
-              status == 500
-              and resp.get("error", {}).get("code") == -32603
-              and resp.get("id") == "ping-23",
+                  status == 500 and json_media_ok(h)
+                  and jsonrpc_error_ok(resp, "ping-23", -32603),
               f"{status} {json.dumps(resp)[:120]}")
         status, h, resp = cli.initialize(
             "2025-06-18", headers={"Mcp-Session-Id": sid}, rid=42)
         check("[store] truncated tombstone initialize 500, "
               "id preserved, none issued",
-              status == 500 and no_issuance_ok(h)
-              and resp.get("id") == 42, str(status))
+              rejected_initialize_ok(status, h, resp, 42,
+                                     500, -32603), str(status))
         with open(sessions, "wb") as f:
             f.write(terminated)
         status, _, _ = cli.rpc("ping", headers=session_headers(sid))
@@ -1548,25 +1822,25 @@ def store_failure_probe(binary):
         assert short != created
         with open(sessions, "wb") as f:
             f.write(short)
-        status, _, resp = cli.rpc(
+        status, h, resp = cli.rpc(
             "ping", headers=session_headers(sid2), rid="ping-23")
         check("[store] shortened creation record ping 500/-32603, "
               "id preserved (not 404)",
-              status == 500
-              and resp.get("error", {}).get("code") == -32603
-              and resp.get("id") == "ping-23",
+                  status == 500 and json_media_ok(h)
+                  and jsonrpc_error_ok(resp, "ping-23", -32603),
               f"{status} {json.dumps(resp)[:120]}")
         status, h, resp = cli.initialize(
             "2025-06-18", headers={"Mcp-Session-Id": sid2}, rid=42)
         check("[store] shortened creation initialize 500, "
               "id preserved, none issued",
-              status == 500 and no_issuance_ok(h)
-              and resp.get("id") == 42, str(status))
+              rejected_initialize_ok(status, h, resp, 42,
+                                     500, -32603), str(status))
         with open(sessions, "wb") as f:
             f.write(created)
-        status, _, resp = cli.rpc("ping", headers=session_headers(sid2))
+        status, h, resp = cli.rpc("ping", headers=session_headers(sid2))
         check("[store] restored creation record ping 200 again",
-              status == 200 and "result" in resp, str(status))
+              status == 200 and json_media_ok(h)
+              and jsonrpc_result_ok(resp, 1), str(status))
         # Lifecycle-inconsistent restored histories fail closed:
         # ping AND fresh initialize are 500/-32603 with ids
         # preserved, nothing is appended, and restoring the
@@ -1583,25 +1857,25 @@ def store_failure_probe(binary):
             inconsistent = created + extra.encode()
             with open(sessions, "wb") as f:
                 f.write(inconsistent)
-            status, _, resp = cli.rpc(
+            status, h_ping, resp = cli.rpc(
                 "ping", headers=session_headers(sid2), rid="ping-23")
-            ping_ok = (status == 500
-                       and resp.get("error", {}).get("code") == -32603
-                       and resp.get("id") == "ping-23")
+            ping_ok = (status == 500 and json_media_ok(h_ping)
+                       and jsonrpc_error_ok(resp, "ping-23", -32603))
             status_i, h, resp_i = cli.initialize("2025-06-18", rid=42)
             with open(sessions, "rb") as f:
                 after = f.read()
             with open(sessions, "wb") as f:
                 f.write(created)
-            status_r, _, resp_r = cli.rpc(
+            status_r, h_r, resp_r = cli.rpc(
                 "ping", headers=session_headers(sid2))
             check(f"[store] inconsistent history ({label}) 500, "
                   "no append, recovery after restore",
-                  ping_ok and status_i == 500 and no_issuance_ok(h)
-                  and resp_i.get("error", {}).get("code") == -32603
-                  and resp_i.get("id") == 42
+                  ping_ok
+                  and rejected_initialize_ok(status_i, h, resp_i, 42,
+                                             500, -32603)
                   and after == inconsistent
-                  and status_r == 200 and "result" in resp_r,
+                  and status_r == 200 and json_media_ok(h_r)
+                  and jsonrpc_result_ok(resp_r, 1),
                   f"ping={status} init={status_i} recovery={status_r}")
     finally:
         srv.stop()
@@ -1933,13 +2207,84 @@ def harness_probe():
           and not json_media_ok(Headers(
               [("Content-Type", "application/json"),
                ("Content-Type", "application/json")])))
+    check("[harness] malformed singleton media type fails, "
+          "quoted comma passes media assertion",
+          json_media_ok(Headers([("Content-Type",
+                                  'application/json; note="a,b;c"')]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json; charset=utf-8, text/plain")]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json; charset")]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json; charset =utf-8")]))
+          and not json_media_ok(Headers([("Content-Type",
+              'application/json; charset="utf-8')]))
+          and not json_media_ok(Headers([("Content-Type",
+              "application/json; a=1; A=2")])))
+    _tool_ok = {"jsonrpc": "2.0", "id": 1, "result": {
+        "isError": False,
+        "content": [{"type": "text", "text": "{}"}]}}
     check("[harness] tool isError true/absent fails tool assertion",
-          tool_result_ok({"jsonrpc": "2.0", "id": 1,
-                          "result": {"isError": False}})
+          tool_result_ok(_tool_ok)
           and not tool_result_ok({"jsonrpc": "2.0", "id": 1,
                                   "result": {"isError": True}})
           and not tool_result_ok({"jsonrpc": "2.0", "id": 1,
-                                  "result": {}}))
+                                  "result": {}})
+          and not tool_result_ok(dict(
+              _tool_ok, error={"code": -32603, "message": "x"})))
+    # Envelope mutations: result+error together, success envelope
+    # where an error is required, float id, wrong media, and a
+    # success initialize missing capabilities/serverInfo must
+    # all fail the central validators.
+    _err = {"jsonrpc": "2.0", "id": 42,
+            "error": {"code": -32603, "message": "store"}}
+    _json_h = Headers([("Content-Type", "application/json")])
+    _init_resp = {"jsonrpc": "2.0", "id": 1, "result": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {"tools": {"listChanged": False}},
+        "serverInfo": {"name": "mailbox-blood", "version": "0"}}}
+    _init_h = Headers([("Content-Type", "application/json"),
+                       ("Mcp-Session-Id", "mb-" + "a" * 32),
+                       ("MCP-Protocol-Version", "2025-06-18")])
+    check("[harness] exact initialize envelopes reject result+error, "
+          "success-as-error, float id, missing capabilities/"
+          "serverInfo",
+          rejected_initialize_ok(500, _json_h, _err, 42, 500, -32603)
+          and not rejected_initialize_ok(
+              500, _json_h, dict(_err, result={}), 42, 500, -32603)
+          and not rejected_initialize_ok(
+              500, _json_h,
+              {"jsonrpc": "2.0", "id": 42, "result": {}},
+              42, 500, -32603)
+          and not rejected_initialize_ok(
+              500, _json_h, dict(_err, id=42.0), 42, 500, -32603)
+          and not rejected_initialize_ok(
+              500, Headers([("Content-Type", "text/plain")]),
+              _err, 42, 500, -32603)
+          and initialize_reply_ok(200, _init_h, _init_resp, 1,
+                                  "2025-06-18", set())
+          and not initialize_reply_ok(
+              200, _init_h,
+              {"jsonrpc": "2.0", "id": 1, "result": {
+                  "protocolVersion": "2025-06-18"}},
+              1, "2025-06-18", set())
+          and not initialize_reply_ok(
+              200, _init_h, dict(_init_resp, error={
+                  "code": -32603, "message": "x"}),
+              1, "2025-06-18", set())
+          and not initialize_reply_ok(
+              200, _init_h, _init_resp, 1, "2025-06-18",
+              {"mb-" + "a" * 32}))
+    check("[harness] type-confused inbox record fails exact "
+          "record assertion",
+          message_record_ok(
+              {"id": 1, "sender": "probe", "recipient": "bob",
+               "subject": "s", "body": "b", "acked": False},
+              "probe", "bob", "s", "b")
+          and not message_record_ok(
+              {"id": True, "sender": "probe", "recipient": "bob",
+               "subject": "s", "body": "b", "acked": 0},
+              "probe", "bob", "s", "b"))
     check("[harness] incomplete session id 'mb-' is invalid",
           not valid_sid("mb-") and valid_sid("mb-" + "a" * 32))
     exact_401 = json.dumps({"expect_unauthorized": True,

@@ -103,7 +103,14 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   same-specificity ranges, empty, and non-UTF-8 Accept also fail
   closed (406). Absent Accept is allowed for
   legacy clients. Non-JSON `Content-Type` on POST → **415**
-  (`application/json; charset=...` is fine).
+  (`application/json; charset=...` is fine). The singleton
+  `Content-Type` is parsed as ONE complete media type, server
+  and validators alike: an unquoted list separator
+  (`application/json; charset=utf-8, text/plain`), a bare or
+  duplicate parameter, whitespace around `=`, or an
+  unterminated quoted value is **415** with no session issued
+  or appended, while a quoted comma/semicolon parameter
+  (`note="a,b;c"`) is data and stays valid.
 - **Origin** (DNS-rebinding defence): absent Origin (non-browser
   client) allowed; present Origin must be loopback
   (`127.0.0.1`/`localhost`/`[::1]`, any port, http/https) or an
@@ -196,14 +203,14 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **313 checks** at this head (120 default + 120
-strict + 10 harness self-tests + 6 occupied-port identity + 8
+Binary mode is **337 checks** at this head (130 default + 130
+strict + 13 harness self-tests + 7 occupied-port identity + 8
 restart persistence + 22 session-store
 failure/corruption/inconsistent-history/batch + 3 opaque-Origin
 allowlist-override + 23
 URL-mode validation/token/replacement + 1 assertion floor; the
 probe prints its own exact count,
-`RESULT ALL PASS (313 checks)`, and literal floor constants
+`RESULT ALL PASS (337 checks)`, and literal floor constants
 (`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
 the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any
@@ -237,15 +244,31 @@ uses a keyed lifecycle index (near-linear): a regression seeds
 8,000 terminated sessions plus one live session and asserts
 ping, terminated reuse, healthz, and fresh initialize all
 complete well under the quadratic predecessor's ~8.7 s.
-Initialize assertions are exact (HTTP status, correlation id
-with exact JSON type — boolean `true` never satisfies integer
-`1` — negotiated version in body and singleton header,
-singleton fresh session id, singleton `application/json`
-response media type, no issuance on rejection, always on the
-current response body, fixture initializations included), the
+Initialize assertions are exact (HTTP status, mutually
+exclusive success/error envelopes — never `result` alongside
+`error` — correlation id with exact JSON type — boolean
+`true` never satisfies integer `1`, nor `42.0` integer `42` —
+negotiated version in body and singleton header, required
+`capabilities`/`serverInfo` on every success path, singleton
+fresh session id against the complete issued history
+(terminated and seeded ids included) with the returned id
+proven usable, singleton complete `application/json`
+response media type, central rejected-initialize validation
+(status, media, exact id, error code, no `result`, no
+issuance; transport refusals separate), always on the
+current response body, fixture initializations included).
+Startup distinguishes retryable listener-acquisition failure
+(before ownership, nothing sent) from protocol failure after
+ownership (healthz/identity initialize/session recording),
+which is never retried against the already-mutated store —
+a first-response-only invalid initialize fails startup. The
 notification 202 body is asserted exactly empty, tool results
-require `isError` exactly false, the session-bound post is
-verified field-by-field and confirmed in the intended inbox,
+require `isError` exactly false, the session-bound post uses
+a unique per-run marker (stale inbox evidence cannot confirm
+it) with strict field types on both the posted and confirming
+inbox records (restart included), and store recovery requires
+the confirming read's own HTTP 200 plus a byte-identical
+message file across the broken-store notification,
 and raw fixtures send the canonical `Host: 127.0.0.1:<port>`
 authority like ordinary requests. Inherited
 `MAILBOX_BLOOD_REQUIRE_SESSION` / `MAILBOX_BLOOD_ALLOWED_ORIGINS`
@@ -256,7 +279,7 @@ scheme/host/path, path parameters (`/mcp;tenant=staging`), empty
 or non-empty query/fragment, userinfo, or missing/non-canonical
 port is rejected before any request is sent (negative fixtures
 aim at a counting listener proving zero connections, plus
-byte-identical files) — runs the 120
+byte-identical files) — runs the 130
 default-mode checks only, uses its CLI token for raw fixtures
 too, and the parent credits the sub-run only when it reports
 exactly the independent expected assertion count (a
