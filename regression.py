@@ -18,6 +18,10 @@ Spawns disposable instances on loopback ports with crafted data files
      recipient filters -> 400, never global/first-wins
  10. MAILBOX_BLOOD_TOKEN="" -> startup refuses (exit != 0, nothing served);
      empty token must never equal a missing bearer on /mcp or /events
+ 11. MCP compat: initialize negotiation (echo supported, unsupported ->
+     latest), Mcp-Session-Id issuance, unknown session 404, DELETE
+     termination then reuse 404, GET /mcp 405 (full matrix in
+     compat_probe.py, a simulator -- not a real client)
 """
 import http.client
 import json
@@ -62,17 +66,25 @@ class Server:
             time.sleep(0.05)
         raise RuntimeError(f"server on {self.port} did not start")
 
-    def call(self, method, path, body=None, token=TOKEN):
+    def call(self, method, path, body=None, token=TOKEN, headers=None):
+        status, _, data = self.call_h(method, path, body, token, headers)
+        return status, data
+
+    def call_h(self, method, path, body=None, token=TOKEN, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        headers = {"Content-Type": "application/json"}
+        h = {"Content-Type": "application/json",
+             "Accept": "application/json, text/event-stream"}
         if token:
-            headers["Authorization"] = f"Bearer {token}"
+            h["Authorization"] = f"Bearer {token}"
+        if headers:
+            h.update(headers)
         c.request(method, path,
-                  json.dumps(body) if body is not None else None, headers)
+                  json.dumps(body) if body is not None else None, h)
         r = c.getresponse()
         data = r.read().decode()
+        resp_headers = {k.lower(): v for k, v in r.getheaders()}
         c.close()
-        return r.status, data
+        return r.status, resp_headers, data
 
     def tool(self, name, args):
         _, data = self.call("POST", "/mcp", {
@@ -295,6 +307,47 @@ try:
 except OSError:
     served = False
 check("empty token serves no unauthenticated /mcp", not served)
+
+
+# 11. MCP compat: negotiation + session lifecycle (see compat_probe.py)
+path = with_data("")
+srv = Server(path)
+def init(version):
+    return srv.call_h("POST", "/mcp", {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": version, "capabilities": {},
+                   "clientInfo": {"name": "regression", "version": "0"}}})
+status, h, data = init("2025-06-18")
+sid = h.get("mcp-session-id", "")
+check("compat initialize echoes 2025-06-18 + session id",
+      status == 200
+      and json.loads(data)["result"]["protocolVersion"] == "2025-06-18"
+      and sid.startswith("mb-"), f"{status} {sid} {data[:120]}")
+status, _, data = init("2099-01-01")
+check("compat unsupported version negotiates to 2025-06-18",
+      json.loads(data)["result"]["protocolVersion"] == "2025-06-18",
+      data[:120])
+sh = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
+status, _ = srv.call("POST", "/mcp",
+                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                     headers=sh)
+check("compat notifications/initialized 202", status == 202, str(status))
+status, _ = srv.call("POST", "/mcp",
+                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                     headers={"Mcp-Session-Id": "mb-" + "0" * 32,
+                              "MCP-Protocol-Version": "2025-06-18"})
+check("compat unknown session 404", status == 404, str(status))
+status, h, _ = srv.call_h("GET", "/mcp", headers={
+    **sh, "Accept": "text/event-stream"})
+check("compat GET /mcp 405 Allow POST, DELETE",
+      status == 405 and "POST" in h.get("allow", ""), f"{status} {h.get('allow')}")
+status, _ = srv.call("DELETE", "/mcp", headers=sh)
+check("compat DELETE session 204", status == 204, str(status))
+status, _ = srv.call("POST", "/mcp",
+                     {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                     headers=sh)
+check("compat terminated session reuse 404", status == 404, str(status))
+srv.stop()
 
 print("RESULT", "FAIL " + ",".join(FAILURES) if FAILURES else "ALL PASS")
 sys.exit(1 if FAILURES else 0)

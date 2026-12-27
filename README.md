@@ -27,6 +27,9 @@ MCP over HTTP (JSON-RPC 2.0, hand-rolled on `pkg/http` `http.Exchange` +
   - `list(recipient?, limit=20)` → summaries (id/sender/recipient/subject/acked)
   - `ack_message(id)` → `{id,acked:true}` (idempotent, `already:true` on
     repeat; unknown id → tool `isError`); publishes SSE `ack` event
+- `GET /mcp` — **405** (`Allow: POST, DELETE`): no server-initiated
+  MCP SSE stream; `DELETE /mcp` terminates a session (**204**);
+  `OPTIONS /mcp` is CORS preflight for browser clients
 - `GET /events` — Bearer auth; **live** SSE stream (`Outcome.Sse` +
   `SseHub` subscribe/publish). Optional `?recipient=<name>` subscribes to
   that inbox only (value is percent-decoded, so `Bob%20Smith` matches
@@ -57,6 +60,29 @@ JSON-RPC 2.0 semantics:
   still get `-32600` even without id (JSON-RPC 2.0 batch example)
 - `id` string/number/null preserved exactly (raw JSON echoed)
 
+MCP Streamable HTTP compat (2025-03-26 / 2025-06-18; full matrix and
+per-client status in [COMPAT.md](COMPAT.md) — **simulator-proven
+only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
+
+- `initialize` echoes a supported `protocolVersion` (2025-06-18,
+  2025-03-26, legacy 2024-11-05); unsupported negotiates to
+  2025-06-18; missing/non-string is `-32602` with no session issued
+- Successful `initialize` issues `Mcp-Session-Id: mb-<128-bit hex>`
+  + `MCP-Protocol-Version`; unknown/terminated session → `404`
+  (re-initialize cue), protocol header unsupported or mismatching
+  the negotiated session version → `400`, absent header assumed
+  2025-03-26. Missing session id is served by default (legacy
+  stateless CLI/daemon); `MAILBOX_BLOOD_REQUIRE_SESSION=1` → `400`
+- `notifications/initialized` → `202` (session validated first)
+- `Accept` on POST must allow `application/json` else `406`
+  (POST replies are JSON, never SSE); non-JSON `Content-Type` →
+  `415`; absent Accept allowed for legacy clients
+- `Origin`: absent allowed; present must be loopback or an exact
+  `MAILBOX_BLOOD_ALLOWED_ORIGINS` entry else `403`, with CORS
+  echo/expose + preflight for allowed browser origins
+- 401 carries `WWW-Authenticate: Bearer`; no OAuth yet. Sessions
+  are file-backed (`<data>.sessions`), survive restart, no expiry
+
 Storage: append-only JSONL file (`MAILBOX_BLOOD_DATA`, default
 `mailbox.jsonl`), re-read on every request, so restart persistence is free.
 Ack appends a `{"ack":<id>}` record; read/list merge it into `acked`.
@@ -81,6 +107,7 @@ MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
   MAILBOX_BLOOD_HEARTBEAT_MS=1000 ./mailbox-blood &
 python3 smoke_bench.py http://127.0.0.1:18110 dummy-token 1000
 python3 regression.py ./mailbox-blood
+python3 compat_probe.py ./mailbox-blood   # MCP compat simulator, dummy loopback
 # restart with same env, then:
 python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
 ```
@@ -151,7 +178,9 @@ read p50 0.765ms on a ~1001-line file the bench itself had written.
   parallelize `handle`, but storage appends/id allocation would need a
   mutex (and reads a shared cache or RwLock) to stay correct; not tried.
 - No TLS (unaudited in Blood anyway), no per-principal auth (one dummy
-  token), no dedupe/threading, `limit` clamped at 10000.
+  token), no OAuth, no server-initiated MCP stream (`GET /mcp` 405),
+  sessions never expire/prune, no dedupe/threading, `limit` clamped
+  at 10000. Real-client compat is unproven — see COMPAT.md.
 - Rootless Podman port publish was not reachable from the Oracle host in
   the first spike; smoke/bench run on container loopback.
 

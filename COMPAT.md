@@ -1,0 +1,148 @@
+# MCP client compatibility — mailbox-blood
+
+Spike only, dummy token, loopback. Never point this at the live
+mailbox (`mailbox.rizeva.my.id`) or its data/secrets.
+
+## Honest status
+
+**No real client has connected to this server yet.** What exists is
+`compat_probe.py`, a simulator that impersonates the *wire behaviour*
+MCP clients are specified to have, run against disposable loopback
+instances with a dummy token. It is not Dot, Gemini, ChatGPT or Muse
+live, and passing it does not prove any of them can connect. Real
+proof needs a dummy staging endpoint reachable by the real client,
+which is an external-staging decision for Rizky (see last section).
+
+Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
+2025-03-26 and 2025-06-18
+(<https://modelcontextprotocol.io/specification/2025-06-18/basic/transports>).
+
+## What the server implements now
+
+- **Version negotiation**: `initialize` echoes a supported
+  `protocolVersion` (2025-06-18, 2025-03-26, legacy 2024-11-05);
+  an unsupported version negotiates to the latest supported
+  (2025-06-18) per lifecycle rules — the client disconnects if it
+  cannot speak that. Missing/non-string `protocolVersion` is
+  `-32602`, no session issued. `capabilities`/`clientInfo` are
+  accepted leniently.
+- **Sessions**: a successful single-message `initialize` returns
+  `Mcp-Session-Id: mb-<128-bit random hex>` (visible ASCII) plus
+  `MCP-Protocol-Version: <negotiated>`. Later POST/GET/DELETE with
+  an unknown or terminated session id get **404** (the client's cue
+  to re-initialize); a known session whose `MCP-Protocol-Version`
+  header differs from the negotiated version gets **400**.
+  `initialize` carrying a stale session id issues a fresh one.
+  Sessions are file-backed (`<data>.sessions`, append-only
+  `+id version` / `-id` records) and survive restart; there is no
+  expiry or pruning yet, so the file grows unboundedly.
+- **Missing session id**: by default a request without
+  `Mcp-Session-Id` is still served (legacy stateless CLI/daemon
+  behaviour, and what `smoke_bench.py`/`regression.py` use).
+  `MAILBOX_BLOOD_REQUIRE_SESSION=1` makes it **400** as the spec
+  recommends for session-requiring servers. Which mode a real
+  deployment should use is unproven until a real client is tested.
+- **`notifications/initialized`** (and any notification): **202**,
+  no body, session validated first (unknown session → 404, not 202).
+- **GET /mcp**: **405** with `Allow: POST, DELETE` — no
+  server-initiated MCP SSE stream. Live mailbox events exist only
+  on the non-MCP `GET /events` stream; MCP clients will not see
+  server notifications/requests. A GET whose `Accept` refuses
+  `text/event-stream` gets 406 first.
+- **DELETE /mcp**: terminates the session (**204**); reuse or
+  re-DELETE gets 404; no session id gets 400.
+- **`MCP-Protocol-Version` header**: unsupported value → **400**;
+  absent → assumed 2025-03-26 per spec and allowed.
+- **Accept**: POST must allow `application/json` (exact, `*/*`,
+  `application/*`; `q=0` does not count) else **406** — POST
+  responses are JSON only, never an SSE stream, so
+  `Accept: text/event-stream` alone is refused rather than answered
+  with JSON the client said it cannot take. Absent Accept is
+  allowed for legacy clients. Non-JSON `Content-Type` on POST →
+  **415** (`application/json; charset=...` is fine).
+- **Origin** (DNS-rebinding defence): absent Origin (non-browser
+  client) allowed; present Origin must be loopback
+  (`127.0.0.1`/`localhost`/`[::1]`, any port, http/https) or an
+  exact `MAILBOX_BLOOD_ALLOWED_ORIGINS` entry, else **403**
+  (including `Origin: null`). Allowed origins get CORS echo +
+  `Access-Control-Expose-Headers: Mcp-Session-Id,
+  MCP-Protocol-Version`, and `OPTIONS /mcp` preflight answers 204
+  with the MCP headers allowed. Behind a TLS-terminating proxy the
+  real browser origin must be allowlisted explicitly.
+- **Auth**: one static Bearer token; 401 carries
+  `WWW-Authenticate: Bearer`. No OAuth 2.1 / protected-resource
+  metadata, no per-principal tokens.
+- **Batches**: still accepted (2025-03-26/legacy affordance;
+  2025-06-18 bodies are a single message). A batch never issues a
+  session, even if it contains `initialize`.
+
+## Per client type
+
+### ChatGPT / Dot connector (remote MCP connector)
+
+- Spec requires: HTTPS endpoint, Streamable HTTP POST initialize →
+  notifications/initialized → tools/list → tools/call, session and
+  protocol-version headers echoed, GET stream or 405, DELETE
+  tolerated. Hosted connectors typically also expect OAuth 2.1
+  discovery (protected-resource metadata + authorization server)
+  unless a static bearer/header auth option is offered.
+- Proven by simulator: negotiation, session issue/validate/404,
+  202 notification, tools/list/call under a session, GET 405,
+  DELETE 204, header validation, 401 shape.
+- Still needs real staging: whether the connector accepts a static
+  bearer token at all vs demanding OAuth; TLS/proxy behaviour;
+  timeouts on GET 405; tool-schema acceptance; whether it sends
+  `Origin` and from where (allowlist entry would be needed).
+
+### Gemini (remote MCP / function-calling bridge)
+
+- Spec requires: same Streamable HTTP lifecycle as above; Gemini
+  surfaces vary (API MCP support vs app connectors), and auth
+  expectations differ per surface.
+- Proven by simulator: same wire behaviours as above.
+- Still needs real staging: which Gemini surface, its auth model,
+  whether it requires the GET SSE stream (we 405), and its
+  protocol-version offer (negotiation covers 2025-03-26/06-18).
+
+### Muse connector (custom connector / remote MCP)
+
+- Spec requires: Streamable HTTP endpoint, OAuth or header auth
+  depending on connector configuration, session/header echo.
+- Proven by simulator: same wire behaviours; CORS preflight +
+  exposed session header for browser-based flows.
+- Still needs real staging: connector auth configuration, Origin
+  value to allowlist, GET 405 tolerance, tool result rendering.
+
+### CLI / daemon (local scripts, mailbox watcher, curl)
+
+- Spec requires: nothing beyond POST JSON-RPC; local clients often
+  skip initialize/session entirely.
+- Proven by simulator + existing suites: stateless default mode
+  keeps `smoke_bench.py`/`regression.py` working unchanged; strict
+  mode available via `MAILBOX_BLOOD_REQUIRE_SESSION=1`.
+- Still needs: nothing external — this is the only client type
+  fully exercised today, and only by our own scripts.
+
+## Running the probe
+
+```sh
+blood check && blood build --release --opt 3 -o mailbox-blood
+python3 compat_probe.py ./mailbox-blood     # spawns dummy loopback
+                                            # instances, default+strict
+python3 compat_probe.py http://127.0.0.1:18110 dummy-token
+                                            # already-running DUMMY only
+```
+
+## What a real-client proof would take (Rizky gate)
+
+1. A disposable staging host with HTTPS, dummy token, dummy data —
+   explicitly not the live mailbox, its data, or its secrets.
+2. Rizky approval to expose that endpoint externally and to
+   configure it in the real client (ChatGPT/Dot, Gemini, Muse).
+3. Per client: initialize → tools/list → post/read/ack round-trip,
+   session reuse across calls, reconnect after DELETE/404, and a
+   note of the exact protocol version + auth mode that worked.
+4. Only then update this file from "simulator" to "proven", per
+   client, with dates.
+
+Until then: **simulator-proven wire compat, zero real clients.**

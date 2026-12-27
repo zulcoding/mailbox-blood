@@ -411,65 +411,99 @@ fn tool_call(id_raw: str, cur: std.json.Cursor) -> str
     }
 }
 
-// One request object -> response string, or .None for a notification.
-// Structural problems (-32600) always get a response, even without id
-// (JSON-RPC 2.0 batch example); valid notifications never do.
-fn process_one(cur: std.json.Cursor) -> Option<str>
+// ---------- MCP Streamable HTTP compat (2025-03-26 / 2025-06-18) ----------
+// Supported protocol versions, latest first. 2024-11-05 is echoed for
+// legacy clients (its HTTP+SSE transport is NOT implemented; see
+// COMPAT.md). An unsupported requested version negotiates down to the
+// latest supported one, per lifecycle version negotiation: the client
+// disconnects if it cannot speak the returned version.
+fn supported_version(v: str) -> bool {
+    v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05"
+}
+
+fn negotiated_version(requested: str) -> str {
+    if supported_version(requested) { requested.clone() } else { "2025-06-18" }
+}
+
+// initialize -> (response, negotiated version). The version is .Some
+// only on success, so the HTTP layer issues a session id exactly then.
+// params.protocolVersion (string) is required; capabilities/clientInfo
+// are accepted leniently (real clients always send them).
+fn initialize_result(id_raw: str, cur: std.json.Cursor) -> (str, Option<str>) {
+    let params = field_cursor(cur, "params") ?? return (rpc_error(id_raw, -32602, "invalid params: params required"), .None)
+    let requested = req_str(params, "protocolVersion") ?? return (rpc_error(id_raw, -32602, "invalid params: protocolVersion (string) required"), .None)
+    let version = negotiated_version(requested)
+    let result = "{\"protocolVersion\":"
+    result.push(std.json.encode(version.clone()))
+    result.push(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"mailbox-blood\",\"version\":\"0.3.0\"}}")
+    (rpc_result(id_raw, result), .Some(version))
+}
+
+// One request object -> (response, negotiated initialize version).
+// Response .None = notification. Structural problems (-32600) always
+// get a response, even without id (JSON-RPC 2.0 batch example); valid
+// notifications never do.
+fn process_one(cur: std.json.Cursor) -> (Option<str>, Option<str>)
     needs { std.sys.Fs, std.sys.Env, http.SseHub }
 {
-    let k = try { cur.kind()? } catch { _ => return .Some(rpc_error("null", -32600, "invalid request")) }
+    let k = try { cur.kind()? } catch { _ => return (.Some(rpc_error("null", -32600, "invalid request")), .None) }
     if !(k is .Object) {
-        return .Some(rpc_error("null", -32600, "invalid request: not an object"))
+        return (.Some(rpc_error("null", -32600, "invalid request: not an object")), .None)
     }
     // id: string/number/null preserved exactly; other types are invalid.
     let has_id = false
     let id_raw = "null"
     if field_cursor(cur, "id") is .Some(idc) {
         has_id = true
-        let ik = try { idc.kind()? } catch { _ => return .Some(rpc_error("null", -32600, "invalid request: bad id")) }
+        let ik = try { idc.kind()? } catch { _ => return (.Some(rpc_error("null", -32600, "invalid request: bad id")), .None) }
         if ik is .Bool || ik is .Array || ik is .Object {
-            return .Some(rpc_error("null", -32600, "invalid request: id must be string, number or null"))
+            return (.Some(rpc_error("null", -32600, "invalid request: id must be string, number or null")), .None)
         }
         id_raw = try { std.text.from_utf8_slice(idc.raw()?)? } catch { _ => "null" }
     }
-    let version = req_str(cur, "jsonrpc") ?? return .Some(rpc_error(id_raw, -32600, "invalid request: jsonrpc must be \"2.0\""))
+    let version = req_str(cur, "jsonrpc") ?? return (.Some(rpc_error(id_raw, -32600, "invalid request: jsonrpc must be \"2.0\"")), .None)
     if version != "2.0" {
-        return .Some(rpc_error(id_raw, -32600, "invalid request: jsonrpc must be \"2.0\""))
+        return (.Some(rpc_error(id_raw, -32600, "invalid request: jsonrpc must be \"2.0\"")), .None)
     }
-    let method = req_str(cur, "method") ?? return .Some(rpc_error(id_raw, -32600, "invalid request: method (string) required"))
+    let method = req_str(cur, "method") ?? return (.Some(rpc_error(id_raw, -32600, "invalid request: method (string) required")), .None)
     if method.len() == 0 {
-        return .Some(rpc_error(id_raw, -32600, "invalid request: method must be non-empty"))
+        return (.Some(rpc_error(id_raw, -32600, "invalid request: method must be non-empty")), .None)
     }
     // params, when present, must be an object (named params only).
     if field_cursor(cur, "params") is .Some(p) {
-        let pk = try { p.kind()? } catch { _ => return .Some(rpc_error(id_raw, -32602, "invalid params")) }
+        let pk = try { p.kind()? } catch { _ => return (.Some(rpc_error(id_raw, -32602, "invalid params")), .None) }
         if !(pk is .Object) {
             if has_id {
-                return .Some(rpc_error(id_raw, -32602, "invalid params: params must be an object"))
+                return (.Some(rpc_error(id_raw, -32602, "invalid params: params must be an object")), .None)
             }
-            return .None
+            return (.None, .None)
         }
     }
     // Only id absence makes a notification. An id-bearing
     // notifications/* request is a regular request: unknown method
-    // gets -32601 with its id, never a silent 202.
+    // gets -32601 with its id, never a silent 202. A notification
+    // initialize never issues a session.
     let is_notification = !has_id
-    let response: str = match method {
-        "initialize" => rpc_result(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mailbox-blood\",\"version\":\"0.2.0\"}}")
-        "ping" => rpc_result(id_raw, "{}")
-        "tools/list" => rpc_result(id_raw, tools_list_json())
-        "tools/call" => tool_call(id_raw, cur)
-        _ => rpc_error(id_raw, -32601, "method not found")
+    let (response, init_version) = match method {
+        "initialize" => initialize_result(id_raw, cur)
+        "ping" => (rpc_result(id_raw, "{}"), Option<str>.None)
+        "tools/list" => (rpc_result(id_raw, tools_list_json()), Option<str>.None)
+        "tools/call" => (tool_call(id_raw, cur), Option<str>.None)
+        _ => (rpc_error(id_raw, -32601, "method not found"), Option<str>.None)
     }
     if is_notification {
-        .None
+        (.None, .None)
     } else {
-        .Some(response)
+        (.Some(response), init_version)
     }
 }
 
-// Whole /mcp body -> response body, or .None for 202 (notification(s) only).
-fn process_body(body: [u8]) -> Option<str>
+// Whole /mcp body -> (response body, negotiated initialize version).
+// Response .None = 202 (notification(s) only). Batches are a
+// 2025-03-26 / legacy affordance (2025-06-18 bodies are a single
+// message): a batch never issues a session, even if it contains an
+// initialize element.
+fn process_body(body: [u8]) -> (Option<str>, Option<str>)
     needs { std.sys.Fs, std.sys.Env, http.SseHub }
 {
     // Trim JSON whitespace; the first value must cover the whole body.
@@ -482,23 +516,24 @@ fn process_body(body: [u8]) -> Option<str>
         end -= 1
     }
     if start >= end {
-        return .Some(rpc_error("null", -32700, "parse error: empty body"))
+        return (.Some(rpc_error("null", -32700, "parse error: empty body")), .None)
     }
     let cur = std.json.Cursor.new(body[start..end])
-    let raw = try { cur.raw()? } catch { _ => return .Some(rpc_error("null", -32700, "parse error")) }
+    let raw = try { cur.raw()? } catch { _ => return (.Some(rpc_error("null", -32700, "parse error")), .None) }
     if raw.len != end - start {
-        return .Some(rpc_error("null", -32700, "parse error: trailing data"))
+        return (.Some(rpc_error("null", -32700, "parse error: trailing data")), .None)
     }
-    let k = try { cur.kind()? } catch { _ => return .Some(rpc_error("null", -32700, "parse error")) }
+    let k = try { cur.kind()? } catch { _ => return (.Some(rpc_error("null", -32700, "parse error")), .None) }
     if k is .Array {
         let responses: Vec<str> = []
         let iter = cur
         let count: u64 = 0
         while true {
-            let elem = try { iter.next_elem()? } catch { _ => return .Some(rpc_error("null", -32700, "parse error")) }
+            let elem = try { iter.next_elem()? } catch { _ => return (.Some(rpc_error("null", -32700, "parse error")), .None) }
             if elem is .Some(e) {
                 count += 1
-                if process_one(e) is .Some(r) {
+                let (resp, _) = process_one(e)
+                if resp is .Some(r) {
                     responses.push(r)
                 }
             } else {
@@ -506,10 +541,10 @@ fn process_body(body: [u8]) -> Option<str>
             }
         }
         if count == 0 {
-            return .Some(rpc_error("null", -32600, "invalid request: empty batch"))
+            return (.Some(rpc_error("null", -32600, "invalid request: empty batch")), .None)
         }
         if responses.len() == 0 {
-            return .None
+            return (.None, .None)
         }
         let out = "["
         let first = true
@@ -522,9 +557,126 @@ fn process_body(body: [u8]) -> Option<str>
             out.push(r)
         }
         out.push("]")
-        return .Some(out)
+        return (.Some(out), .None)
     }
     process_one(cur)
+}
+
+// True when the body is a single id-bearing initialize request; such
+// a request is exempt from session validation (it creates the
+// session) and always gets a fresh session id, even if it carries a
+// stale Mcp-Session-Id header.
+fn body_is_initialize(body: [u8]) -> bool {
+    let start: u64 = 0
+    let end: u64 = body.len
+    while start < end && (body[start] == 32 || body[start] == 9 || body[start] == 10 || body[start] == 13) {
+        start += 1
+    }
+    while end > start && (body[end - 1] == 32 || body[end - 1] == 9 || body[end - 1] == 10 || body[end - 1] == 13) {
+        end -= 1
+    }
+    if start >= end {
+        return false
+    }
+    let cur = std.json.Cursor.new(body[start..end])
+    let k = try { cur.kind()? } catch { _ => return false }
+    if !(k is .Object) {
+        return false
+    }
+    if field_cursor(cur, "id") is .None {
+        return false
+    }
+    let method = req_str(cur, "method") ?? return false
+    method == "initialize"
+}
+
+// ---------- sessions (file-backed, like storage) ----------
+// Append-only records next to the data file: "+<id> <version>" on
+// initialize, "-<id>" on DELETE termination; last record wins. The
+// handler is serialized, so no locking is needed today. Sessions
+// survive restart (a client may keep using its id); the file grows
+// unboundedly in this spike (no expiry/pruning yet, see COMPAT.md).
+
+fn sessions_path() -> str needs { std.sys.Env } {
+    let p = data_path()
+    p.push(".sessions")
+    p
+}
+
+fn session_lookup(id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let present = try { std.sys.Fs.exists(sessions_path())? } catch { _ => return .None }
+    if !present {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(sessions_path())? } catch { _ => return .None }
+    let found: Option<str> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.clone()
+        if line.starts_with("+") {
+            let parts = line[1..line.len()].clone().split(" ")
+            if parts.len() == 2 && parts[0] == id && supported_version(parts[1].clone()) {
+                found = .Some(parts[1].clone())
+            }
+        } else if line.starts_with("-") {
+            if line[1..line.len()] == id {
+                found = .None
+            }
+        }
+    }
+    found
+}
+
+fn session_append(record: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let present = try { std.sys.Fs.exists(sessions_path())? } catch { _ => return false }
+    let prefix = ""
+    if present {
+        let existing = try { std.sys.Fs.read_text(sessions_path())? } catch { _ => return false }
+        if existing.len() > 0 && !existing.ends_with("\n") {
+            prefix = "\n"
+        }
+    }
+    try {
+        let fd = std.sys.Fs.open(sessions_path(), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let payload = prefix.clone()
+        payload.push(record)
+        payload.push("\n")
+        std.sys.Fs.write_all(fd, payload)?
+        true
+    } catch { _ => false }
+}
+
+fn new_session_id() -> Option<str> needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { _ => return .None }
+    let hex = "0123456789abcdef"
+    let id = "mb-"
+    for b in bytes {
+        id.push(hex[(b / 16).to_u64()..(b / 16).to_u64() + 1].clone())
+        id.push(hex[(b % 16).to_u64()..(b % 16).to_u64() + 1].clone())
+    }
+    .Some(id)
+}
+
+fn session_create(version: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random }
+{
+    let attempts: u64 = 0
+    while attempts < 3 {
+        attempts += 1
+        let id = new_session_id() ?? return .None
+        if session_lookup(id.clone()) is .Some(_) {
+            continue
+        }
+        let record = "+"
+        record.push(id.clone())
+        record.push(" ")
+        record.push(version.clone())
+        if session_append(record) {
+            return .Some(id)
+        }
+        return .None
+    }
+    .None
 }
 
 // ---------- HTTP layer (Exchange + SseHub live SSE) ----------
@@ -533,6 +685,202 @@ fn json_response(status: u16, move body: str) -> http.Response {
     let resp = http.Response.text(status, move body)
     resp.content_type = "application/json"
     resp
+}
+
+fn json_response_h(status: u16, move body: str, headers: str) -> http.Response {
+    let resp = json_response(status, move body)
+    resp.headers.push(headers)
+    resp
+}
+
+fn lower_ascii(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    try { std.text.from_utf8_slice(out)? } catch { _ => s.clone() }
+}
+
+// Accept handling: absent header allows anything (legacy clients);
+// a present header must allow the media type we will return
+// (exact, */*, or type/*; q=0 entries do not count), else 406.
+// POST returns application/json only, so an Accept of only
+// text/event-stream is refused instead of silently returning JSON.
+fn accept_allows(accept: Option<str>, media: str) -> bool {
+    let value = accept ?? return true
+    let wild = media.split("/")[0].clone()
+    wild.push("/*")
+    for part in value.split(",") {
+        let params = part.split(";")
+        let token = lower_ascii(params[0].trim().clone())
+        if token != media && token != "*/*" && token != wild {
+            continue
+        }
+        let refused = false
+        let i: u64 = 1
+        while i < params.len() {
+            let param = lower_ascii(params[i].trim().clone())
+            if param == "q=0" || param == "q=0.0" || param == "q=0.00" || param == "q=0.000" {
+                refused = true
+            }
+            i += 1
+        }
+        if !refused {
+            return true
+        }
+    }
+    false
+}
+
+// Origin validation (DNS-rebinding defence, spec MUST): absent
+// Origin = non-browser client, allowed. Present Origin must be a
+// loopback origin or an exact entry of MAILBOX_BLOOD_ALLOWED_ORIGINS
+// (comma-separated); anything else (incl. "null") is 403.
+fn loopback_origin(origin: str) -> bool {
+    let rest = ""
+    if origin.starts_with("http://") {
+        rest = origin[7..origin.len()].clone()
+    } else if origin.starts_with("https://") {
+        rest = origin[8..origin.len()].clone()
+    } else {
+        return false
+    }
+    if rest.len() == 0 || rest.contains("/") {
+        return false
+    }
+    let host = rest.clone()
+    if rest.starts_with("[::1]") {
+        host = "[::1]"
+        rest = rest[5..rest.len()].clone()
+    } else {
+        let colon: i64 = -1
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest.byte(i) == 58 {
+                colon = i.to_i64()
+                break
+            }
+            i += 1
+        }
+        if colon >= 0 {
+            host = rest[0..colon.to_u64()].clone()
+            rest = rest[colon.to_u64()..rest.len()].clone()
+        } else {
+            rest = ""
+        }
+    }
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return false
+    }
+    if rest.len() == 0 {
+        return true
+    }
+    if !rest.starts_with(":") || rest.len() < 2 {
+        return false
+    }
+    let i: u64 = 1
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn origin_allowed(origin: str) -> bool needs { std.sys.Env } {
+    if loopback_origin(origin.clone()) {
+        return true
+    }
+    let allowed = std.sys.Env.var("MAILBOX_BLOOD_ALLOWED_ORIGINS") ?? ""
+    for entry in allowed.split(",") {
+        if entry.trim() == origin {
+            return true
+        }
+    }
+    false
+}
+
+// CORS echo for an allowed browser origin; empty otherwise. The
+// origin was validated above, so echoing it cannot inject headers.
+fn cors_headers(origin: Option<str>) -> str needs { std.sys.Env } {
+    let value = origin ?? return ""
+    if !origin_allowed(value.clone()) {
+        return ""
+    }
+    let h = "Access-Control-Allow-Origin: "
+    h.push(value)
+    h.push("\r\nAccess-Control-Expose-Headers: Mcp-Session-Id, MCP-Protocol-Version\r\nVary: Origin\r\n")
+    h
+}
+
+fn require_session() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("MAILBOX_BLOOD_REQUIRE_SESSION") ?? ""
+    v == "1" || v == "true"
+}
+
+// Shared /mcp gate. .Some(response) = refuse with it; .None = proceed.
+// Order: auth 401, Origin 403, protocol-version header 400, session
+// (unknown/terminated 404; missing 400 only in strict mode -- the
+// default keeps legacy stateless CLI/daemon clients working, see
+// COMPAT.md), negotiated-version mismatch 400, Accept 406,
+// Content-Type 415 (POST only). An absent MCP-Protocol-Version
+// header is assumed 2025-03-26 per spec and allowed.
+fn mcp_gate(req: http.Request, is_initialize: bool, is_post: bool)
+    -> Option<http.Response>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let cors = cors_headers(req.header("Origin"))
+    if (req.bearer() ?? "") != token() {
+        let h = "WWW-Authenticate: Bearer\r\n"
+        h.push(cors)
+        return .Some(json_response_h(401, "{\"error\":\"unauthorized\"}", h))
+    }
+    if req.header("Origin") is .Some(origin) {
+        if !origin_allowed(origin) {
+            return .Some(json_response(403, "{\"error\":\"origin not allowed\"}"))
+        }
+    }
+    let proto = req.header("MCP-Protocol-Version")
+    if proto is .Some(v) {
+        if !supported_version(v.clone()) {
+            return .Some(json_response_h(400, "{\"error\":\"unsupported MCP-Protocol-Version\"}", cors))
+        }
+    }
+    if !is_initialize {
+        if req.header("Mcp-Session-Id") is .Some(sid) {
+            let negotiated = session_lookup(sid) ?? return .Some(json_response_h(404, "{\"error\":\"unknown or terminated session; re-initialize\"}", cors))
+            if proto is .Some(v) {
+                if v != negotiated {
+                    return .Some(json_response_h(400, "{\"error\":\"MCP-Protocol-Version does not match negotiated session version\"}", cors))
+                }
+            }
+        } else if require_session() {
+            return .Some(json_response_h(400, "{\"error\":\"Mcp-Session-Id header required\"}", cors))
+        }
+    }
+    if is_post {
+        if !accept_allows(req.header("Accept"), "application/json") {
+            return .Some(json_response_h(406, "{\"error\":\"Accept must allow application/json\"}", cors))
+        }
+        if req.header("Content-Type") is .Some(ct) {
+            let media = lower_ascii(ct.split(";")[0].trim().clone())
+            if media != "application/json" {
+                return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors))
+            }
+        }
+    } else if !accept_allows(req.header("Accept"), "text/event-stream") {
+        // GET /mcp: the client must accept SSE; we then answer 405
+        // (no server-initiated MCP stream). DELETE carries no Accept
+        // requirement in practice, but a present header that refuses
+        // everything is still a client error worth naming.
+        return .Some(json_response_h(406, "{\"error\":\"Accept must allow text/event-stream\"}", cors))
+    }
+    .None
 }
 
 fn heartbeat_ms() -> u64 needs { std.sys.Env } {
@@ -634,11 +982,14 @@ fn query_recipient(req: http.Request) -> (bool, bool, str) {
     }
 }
 
-layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } {
+layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random, http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", 0)?
         b.add(.Post, "/mcp", 1)?
         b.add_stream(.Get, "/events", 2)?
+        b.add(.Get, "/mcp", 3)?
+        b.add(.Delete, "/mcp", 4)?
+        b.add(.Options, "/mcp", 5)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -648,13 +999,32 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } 
         match req.route_id {
             0 => http.Outcome.Reply(json_response(200, "{\"status\":\"ok\",\"service\":\"mailbox-blood\"}"))
             1 => {
-                if (req.bearer() ?? "") != token() {
-                    return http.Outcome.Reply(json_response(401, "{\"error\":\"unauthorized\"}"))
+                let is_init = body_is_initialize(req.body_bytes())
+                if mcp_gate(req, is_init, true) is .Some(refusal) {
+                    return http.Outcome.Reply(refusal)
                 }
-                match process_body(req.body_bytes()) {
-                    .Some(out) => http.Outcome.Reply(json_response(200, out))
-                    .None => http.Outcome.Reply(http.Response.text(202, ""))
+                let cors = cors_headers(req.header("Origin"))
+                let (out, init_version) = process_body(req.body_bytes())
+                if out is .Some(body) {
+                    if init_version is .Some(version) {
+                        // Issue the session id on the InitializeResult
+                        // response. If it cannot be recorded, fail
+                        // closed with 500 instead of a session the
+                        // next request would 404 on.
+                        let sid = session_create(version.clone()) ?? return http.Outcome.Reply(json_response_h(500, "{\"error\":\"session create failed\"}", cors))
+                        let h = cors.clone()
+                        h.push("Mcp-Session-Id: ")
+                        h.push(sid)
+                        h.push("\r\nMCP-Protocol-Version: ")
+                        h.push(version)
+                        h.push("\r\n")
+                        return http.Outcome.Reply(json_response_h(200, body, h))
+                    }
+                    return http.Outcome.Reply(json_response_h(200, body, cors))
                 }
+                let resp = http.Response.text(202, "")
+                resp.headers.push(cors)
+                http.Outcome.Reply(resp)
             }
             2 => {
                 if (req.bearer() ?? "") != token() {
@@ -678,6 +1048,48 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } 
                     head: http.ResponseHead.sse(),
                     config: http.SseConfig { heartbeat_ms: heartbeat_ms() },
                 }
+            }
+            3 => {
+                // GET /mcp: no server-initiated MCP SSE stream here
+                // (live mailbox events are on the non-MCP /events);
+                // 405 is the spec-sanctioned answer.
+                if mcp_gate(req, false, false) is .Some(refusal) {
+                    return http.Outcome.Reply(refusal)
+                }
+                let h = cors_headers(req.header("Origin"))
+                h.push("Allow: POST, DELETE\r\n")
+                http.Outcome.Reply(json_response_h(405, "{\"error\":\"no server-initiated SSE stream on /mcp\"}", h))
+            }
+            4 => {
+                // DELETE /mcp: explicit session termination.
+                if mcp_gate(req, false, false) is .Some(refusal) {
+                    return http.Outcome.Reply(refusal)
+                }
+                let cors = cors_headers(req.header("Origin"))
+                let sid = req.header("Mcp-Session-Id") ?? return http.Outcome.Reply(json_response_h(400, "{\"error\":\"Mcp-Session-Id header required\"}", cors))
+                let record = "-"
+                record.push(sid)
+                if !session_append(record) {
+                    return http.Outcome.Reply(json_response_h(500, "{\"error\":\"session terminate failed\"}", cors))
+                }
+                let resp = http.Response.text(204, "")
+                resp.headers.push(cors)
+                http.Outcome.Reply(resp)
+            }
+            5 => {
+                // CORS preflight for browser MCP clients; no auth.
+                if req.header("Origin") is .Some(origin) {
+                    if !origin_allowed(origin) {
+                        return http.Outcome.Reply(json_response(403, "{\"error\":\"origin not allowed\"}"))
+                    }
+                }
+                let h = cors_headers(req.header("Origin"))
+                h.push("Access-Control-Allow-Methods: POST, GET, DELETE, OPTIONS\r\n")
+                h.push("Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\n")
+                h.push("Access-Control-Max-Age: 600\r\n")
+                let resp = http.Response.text(204, "")
+                resp.headers.push(h)
+                http.Outcome.Reply(resp)
             }
             _ => http.Outcome.Reply(http.Response.text(404, "not found\n"))
         }
