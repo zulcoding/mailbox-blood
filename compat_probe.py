@@ -453,15 +453,21 @@ def message_record_ok(record, sender, recipient, subject, body):
             and record.get("acked") is False)
 
 
-def inbox_payload_ok(inbox):
-    """Exact read_inbox/list payload envelope: exactly
-    {messages, count}, messages a list, count an int (not bool)
-    equal to len(messages). A wrong/typed count cannot confirm."""
-    return (isinstance(inbox, dict)
+def inbox_payload_ok(inbox, limit=None):
+    """Exact read_inbox/list payload: exactly {messages, count},
+    count = TOTAL matching (int, not bool), messages = latest
+    page: len == min(limit, count) when limit given, else
+    len == count. Wrong/typed/truncated counts cannot confirm,
+    and a correct limited page (count > len) still passes."""
+    if not (isinstance(inbox, dict)
             and set(inbox) == {"messages", "count"}
             and isinstance(inbox.get("messages"), list)
             and type(inbox.get("count")) is int
-            and inbox["count"] == len(inbox["messages"]))
+            and inbox["count"] >= len(inbox["messages"])):
+        return False
+    if limit is None:
+        return inbox["count"] == len(inbox["messages"])
+    return len(inbox["messages"]) == min(limit, inbox["count"])
 
 
 def initialize_reply_ok(status, headers, resp, rid, negotiated,
@@ -860,7 +866,7 @@ def probe(cli, strict=False, history_complete=True):
           and tool_result_ok(resp)
           and status_r == 200 and json_media_ok(h_read)
           and tool_result_ok(resp_r)
-          and inbox_payload_ok(inbox)
+          and inbox_payload_ok(inbox, 50)
           and message_record_ok(posted, "probe", "bob",
                                 subject, body_text)
           and len(in_bob) == 1
@@ -1932,7 +1938,7 @@ def persistence_probe(binary):
               "in bob inbox",
               status == 200 and json_media_ok(h_read)
               and tool_result_ok(resp)
-              and inbox_payload_ok(inbox)
+              and inbox_payload_ok(inbox, 10)
           and message_record_ok(posted, "probe", "bob",
                                     subject, body_text)
               and len(in_bob) == 1
@@ -2789,7 +2795,10 @@ def harness_probe():
           and not inbox_payload_ok({"messages": [], "count": 1})
           and not inbox_payload_ok({"messages": [], "count": True})
           and not inbox_payload_ok({"messages": [], "count": 0,
-                                    "extra": 1}))
+                                    "extra": 1})
+          and inbox_payload_ok({"messages": [{}] * 50, "count": 51}, 50)
+          and not inbox_payload_ok({"messages": [{}] * 49, "count": 51}, 50)
+          and not inbox_payload_ok({"messages": [{}] * 50, "count": 49}, 50))
     check("[harness] type-confused inbox record fails exact "
           "record assertion",
           message_record_ok(

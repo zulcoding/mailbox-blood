@@ -101,7 +101,7 @@ def tool_shape_ok(resp, rid=1, expect_is_error=False):
     result = resp.get("result")
     if not isinstance(result, dict) \
             or set(result) != {"content", "isError"} \
-            or not isinstance(result.get("isError"), bool):
+            or result.get("isError") is not expect_is_error:
         return False
     content = result.get("content")
     return (isinstance(content, list) and len(content) == 1
@@ -194,8 +194,9 @@ def smoke():
           and set(resp["result"]) == {"protocolVersion",
                                       "capabilities", "serverInfo"}
           and resp["result"]["protocolVersion"] == "2024-11-05"
-          and resp["result"]["capabilities"] == {
-              "tools": {"listChanged": False}}
+          and set(resp["result"]["capabilities"]) == {"tools"}
+          and set(resp["result"]["capabilities"]["tools"]) == {"listChanged"}
+          and resp["result"]["capabilities"]["tools"]["listChanged"] is False
           and set(resp["result"]["serverInfo"]) == {"name", "version"}
           and resp["result"]["serverInfo"]["name"] == "mailbox-blood"
           and isinstance(resp["result"]["serverInfo"]["version"], str)

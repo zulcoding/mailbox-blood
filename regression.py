@@ -519,15 +519,21 @@ def ping_usable(srv, sid, version="2025-06-18", rid=9):
             and ping_result_ok(decode_json(data), rid))
 
 
-def inbox_payload_ok(inbox):
-    """Exact read_inbox/list payload envelope: exactly
-    {messages, count}, messages a list, count an int (not bool)
-    equal to len(messages). A wrong/typed count cannot confirm."""
-    return (isinstance(inbox, dict)
+def inbox_payload_ok(inbox, limit=None):
+    """Exact read_inbox/list payload: exactly {messages, count},
+    count = TOTAL matching (int, not bool), messages = latest
+    page: len == min(limit, count) when limit given, else
+    len == count. Wrong/typed/truncated counts cannot confirm,
+    and a correct limited page (count > len) still passes."""
+    if not (isinstance(inbox, dict)
             and set(inbox) == {"messages", "count"}
             and isinstance(inbox.get("messages"), list)
             and type(inbox.get("count")) is int
-            and inbox["count"] == len(inbox["messages"]))
+            and inbox["count"] >= len(inbox["messages"])):
+        return False
+    if limit is None:
+        return inbox["count"] == len(inbox["messages"])
+    return len(inbox["messages"]) == min(limit, inbox["count"])
 
 
 def initialize_reply_ok(status, headers, data, rid, negotiated,
@@ -1504,7 +1510,9 @@ _tool_ok = {"jsonrpc": "2.0", "id": 1, "result": {
 check("harness inbox payload exact count rejects wrong/typed count",
       inbox_payload_ok({"messages": [], "count": 0})
       and not inbox_payload_ok({"messages": [], "count": 1})
-      and not inbox_payload_ok({"messages": [], "count": True}))
+      and not inbox_payload_ok({"messages": [], "count": True})
+      and inbox_payload_ok({"messages": [{}] * 50, "count": 51}, 50)
+      and not inbox_payload_ok({"messages": [{}] * 49, "count": 51}, 50))
 check("harness tool content exact shape rejects null item, "
       "image type, extra members",
       tool_result_ok(_tool_ok)
