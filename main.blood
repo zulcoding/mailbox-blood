@@ -422,12 +422,13 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
     }
     let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
     let (code, opened) = open_writer()
-    if code == 1 {
-        return rpc_error(id_raw, -32603, "internal error: storage import failed")
+    let db = match opened {
+        .Some(db) => db,
+        .None => return rpc_error(id_raw, -32603,
+            if code == 1 { "internal error: storage import failed" }
+            else if existed { "internal error: storage read failed" }
+            else { "internal error: storage write failed" }),
     }
-    let db = opened ?? return rpc_error(id_raw, -32603,
-        if existed { "internal error: storage read failed" }
-        else { "internal error: storage write failed" })
     // Allocate the id from the meta counter inside the same
     // BEGIN IMMEDIATE transaction as the insert, so concurrent
     // posters (other processes included) can never share an id,
@@ -505,10 +506,12 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
     // database file. Missing database = empty mailbox.
     if import_path() is .Some(_) {
         let (code, opened) = open_writer()
-        if code == 1 {
-            return rpc_error(id_raw, -32603, "internal error: storage import failed")
+        let wdb = match opened {
+            .Some(db) => db,
+            .None => return rpc_error(id_raw, -32603,
+                if code == 1 { "internal error: storage import failed" }
+                else { "internal error: storage read failed" }),
         }
-        let wdb = opened ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
         bsqlite.Database.close(move wdb)
     }
     let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
@@ -610,10 +613,12 @@ fn tool_ack(id_raw: str, args: std.json.Cursor) -> str
         return tool_result(id_raw, "{\"error\":\"message not found\",\"id\":${std.text.show(mid)},\"acked\":false}", true)
     }
     let (code, opened) = open_writer()
-    if code == 1 {
-        return rpc_error(id_raw, -32603, "internal error: storage import failed")
+    let db = match opened {
+        .Some(db) => db,
+        .None => return rpc_error(id_raw, -32603,
+            if code == 1 { "internal error: storage import failed" }
+            else { "internal error: storage read failed" }),
     }
-    let db = opened ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
     // (state, recipient): 0 not found, 1 already acked, 2 acked now.
     // The acks row and the denormalized flag commit together.
     let outcome: Option<(u64, str)> = try {
