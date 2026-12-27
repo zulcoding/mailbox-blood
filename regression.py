@@ -111,7 +111,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 131
+EXPECTED_CHECKS = 132
 
 
 def free_port():
@@ -919,6 +919,23 @@ check("torn tail inbox keeps only valid msg",
       [m["subject"] for m in inbox["messages"]] == ["first"], json.dumps(inbox))
 srv.stop()
 
+# 1b. controlled over-limit inbox: known total 51, limit 50 ->
+# exactly 50 latest records and count exactly 51 (reported total
+# independently verified, not just page-length consistency)
+_seed51 = "".join(json.dumps(
+    {"id": i, "sender": "alice", "recipient": "bob",
+     "subject": f"s{i}", "body": "b", "acked": False}) + "\n"
+    for i in range(1, 52))
+srv = Server(with_data(_seed51))
+_, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 50})
+check("over-limit inbox exact total count=51 page=50 ids 2..51",
+      inbox_payload_ok(inbox, 50) and inbox["count"] == 51
+      and len(inbox["messages"]) == 50
+      and inbox["messages"][0]["id"] == 2
+      and inbox["messages"][-1]["id"] == 51,
+      json.dumps(inbox)[:160])
+srv.stop()
+
 # 2. valid record, missing final newline -> repaired
 path = with_data(MSG1)  # no trailing newline
 srv = Server(path)
@@ -1510,7 +1527,7 @@ _tool_ok = {"jsonrpc": "2.0", "id": 1, "result": {
 check("harness inbox payload exact count rejects wrong/typed count",
       inbox_payload_ok({"messages": [], "count": 0})
       and not inbox_payload_ok({"messages": [], "count": 1})
-      and not inbox_payload_ok({"messages": [], "count": True})
+      and not inbox_payload_ok({"messages": [], "count": False})
       and inbox_payload_ok({"messages": [{}] * 50, "count": 51}, 50)
       and not inbox_payload_ok({"messages": [{}] * 49, "count": 51}, 50))
 check("harness tool content exact shape rejects null item, "

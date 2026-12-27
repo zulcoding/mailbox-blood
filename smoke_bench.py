@@ -228,7 +228,7 @@ def smoke():
     mine = [m for m in listing["messages"] if m["id"] == mid]
     check("list summary acked=false", len(mine) == 1 and mine[0]["acked"] is False and "body" not in mine[0])
     _, _, acked = tool(c, "ack_message", {"id": mid})
-    check("ack_message", acked == {"id": mid, "acked": True}, json.dumps(acked))
+    check("ack_message", set(acked) == {"id", "acked"} and type(acked["id"]) is int and acked["id"] == mid and acked["acked"] is True, json.dumps(acked))
     _, _, inbox = tool(c, "read_inbox", {"recipient": "bob", "limit": 5})
     mine = [m for m in inbox["messages"] if m["id"] == mid]
     check("read_inbox acked=true after ack", len(mine) == 1 and mine[0]["acked"] is True)

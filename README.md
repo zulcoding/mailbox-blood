@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (131 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
+`regression.py` (132 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -166,7 +166,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (131 checks) covers torn-tail rejection (ASCII and
+`regression.py` (132 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write

@@ -2793,7 +2793,7 @@ def harness_probe():
           "typed count, extra members",
           inbox_payload_ok({"messages": [], "count": 0})
           and not inbox_payload_ok({"messages": [], "count": 1})
-          and not inbox_payload_ok({"messages": [], "count": True})
+          and not inbox_payload_ok({"messages": [], "count": False})
           and not inbox_payload_ok({"messages": [], "count": 0,
                                     "extra": 1})
           and inbox_payload_ok({"messages": [{}] * 50, "count": 51}, 50)
