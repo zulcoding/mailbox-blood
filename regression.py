@@ -29,10 +29,19 @@ Spawns disposable instances on loopback ports with crafted data files
      entries never match an empty Origin; session + tombstone
      survive restart. Free ports, inherited strict/allowlist env
      cleared (full matrix also in compat_probe.py).
+ 13. Astra/Sol PR#2 R2: RFC 9110 Accept structure (q=1. valid;
+     duplicate/malformed q anywhere and quoted-parameter commas
+     fail closed; media-parameter ranges do not match the plain
+     representation), GET 405 Allow includes OPTIONS (exact token
+     set), listener ownership proven via /proc before any request
+     is sent to a spawned child, and every temporary fixture file
+     is cleaned up.
 """
+import atexit
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -60,6 +69,85 @@ def check(label, cond, detail=""):
         FAILURES.append(label)
 
 
+_TEMP_FILES = []
+_TEMP_DIRS = []
+
+
+def _register_file(path):
+    _TEMP_FILES.append(path)
+    return path
+
+
+def temp_dir():
+    path = tempfile.mkdtemp()
+    _TEMP_DIRS.append(path)
+    return path
+
+
+def cleanup_temps():
+    """Remove every fixture-owned temp file/dir (idempotent).
+    Server.stop() removes its own data/.sessions; this sweeps the
+    rest (parent dirs, empty-token fixture) and runs at exit too,
+    so repeated runs leave nothing behind. Restart keeps files:
+    it never calls stop()."""
+    for path in _TEMP_FILES:
+        for candidate in (path, path + ".sessions"):
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+    for path in _TEMP_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(cleanup_temps)
+
+
+def header_tokens(headers, name):
+    """Exact comma-separated header tokens, case-normalized."""
+    return {t.strip().lower() for t in headers.get(name, "").split(",")
+            if t.strip()}
+
+
+def _listener_inodes(port):
+    inodes = set()
+    seen_table = False
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        seen_table = True
+        for row in rows:
+            fields = row.split()
+            if len(fields) < 10 or fields[3] != "0A":  # LISTEN
+                continue
+            if int(fields[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(fields[9])
+    if not seen_table:
+        raise RuntimeError(
+            "/proc/net/tcp unavailable: spawned fixtures need Linux "
+            "/proc to prove listener ownership before writing")
+    return inodes
+
+
+def _child_socket_inodes(pid):
+    inodes = set()
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return inodes
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            inodes.add(target[8:-1])
+    return inodes
+
+
 class Server:
     def __init__(self, data_path, extra_env=None):
         self.data_path = data_path
@@ -69,44 +157,78 @@ class Server:
     def _start(self):
         # Free port per instance; inherited strict/allowlist env
         # cleared so a strict shell cannot change fixture semantics.
-        self.port = free_port()
-        env = dict(os.environ)
-        env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
-        env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
-        env.update(MAILBOX_BLOOD_TOKEN=TOKEN,
-                   MAILBOX_BLOOD_DATA=self.data_path,
-                   MAILBOX_BLOOD_PORT=str(self.port),
-                   MAILBOX_BLOOD_HEARTBEAT_MS="1000",
-                   MAILBOX_BLOOD_REQUIRE_SESSION="0",
-                   MAILBOX_BLOOD_ALLOWED_ORIGINS="")
-        env.update(self.extra_env)
-        self.proc = subprocess.Popen([BIN], env=env,
-                                     stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+        # Ownership of the listener is proven via /proc BEFORE any
+        # request is sent: while the port is unowned or owned by
+        # someone else (slow child, occupier) nothing is sent; a
+        # child that loses the bind race exits and we retry on a
+        # new port, never writing to an unrelated instance.
+        last_err = None
+        for _attempt in range(5):
+            self.port = free_port()
+            env = dict(os.environ)
+            env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
+            env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
+            env.update(MAILBOX_BLOOD_TOKEN=TOKEN,
+                       MAILBOX_BLOOD_DATA=self.data_path,
+                       MAILBOX_BLOOD_PORT=str(self.port),
+                       MAILBOX_BLOOD_HEARTBEAT_MS="1000",
+                       MAILBOX_BLOOD_REQUIRE_SESSION="0",
+                       MAILBOX_BLOOD_ALLOWED_ORIGINS="")
+            env.update(self.extra_env)
+            self.proc = subprocess.Popen([BIN], env=env,
+                                         stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            try:
+                self._wait_owned()
+                return
+            except Exception as err:
+                last_err = err
+                if self.proc.poll() is None:
+                    self.proc.kill()
+                self.proc.wait()
+        raise RuntimeError(f"could not spawn own instance: {last_err}")
+
+    def _wait_owned(self):
         deadline = time.time() + 10
-        while time.time() < deadline:
+        while True:
             if self.proc.poll() is not None:
                 raise RuntimeError(
                     f"server exited rc={self.proc.returncode} "
                     f"(port {self.port} occupied?)")
+            listeners = _listener_inodes(self.port)
+            owned = listeners & _child_socket_inodes(self.proc.pid)
+            if len(listeners) == 1 and owned:
+                break
+            if owned:
+                raise RuntimeError(
+                    f"multiple listeners on port {self.port}")
+            if time.time() >= deadline:
+                raise RuntimeError(
+                    f"child never owned listener on {self.port} "
+                    "(no request was sent)")
+            time.sleep(0.02)
+        deadline = time.time() + 10
+        while True:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"server exited rc={self.proc.returncode} after bind")
             try:
                 status, body = self.call("GET", "/healthz", token=None)
-                if status == 200 and "mailbox-blood" in body:
-                    # Settle: a child that lost the bind race to an
-                    # unrelated instance exits here, before any
-                    # state-changing test request is sent to it.
-                    time.sleep(0.2)
-                    if self.proc.poll() is not None:
-                        raise RuntimeError(
-                            f"server exited rc={self.proc.returncode} "
-                            f"(port {self.port} owned by unrelated instance)")
-                    return
             except OSError:
-                pass
-            time.sleep(0.05)
-        self.proc.kill()
-        self.proc.wait()
-        raise RuntimeError(f"server on {self.port} did not start")
+                if time.time() >= deadline:
+                    raise RuntimeError(
+                        f"server on {self.port} did not answer healthz")
+                time.sleep(0.05)
+                continue
+            try:
+                health = json.loads(body)
+            except ValueError:
+                health = {}
+            if status != 200 or health.get("service") != "mailbox-blood" \
+                    or health.get("status") != "ok":
+                raise RuntimeError(
+                    f"unexpected /healthz {status} {body[:80]}")
+            return
 
     def restart(self):
         self.proc.kill()
@@ -203,15 +325,25 @@ class Server:
         return status, data.decode(errors="replace")
 
     def stop(self):
+        """Final stop: kill and remove fixture-owned data files.
+        Restart uses _start() directly, so files survive restarts
+        and are removed only here / by cleanup_temps()."""
         self.proc.kill()
         self.proc.wait()
+        if os.path.isdir(self.data_path):
+            shutil.rmtree(self.data_path, ignore_errors=True)
+        for candidate in (self.data_path, self.data_path + ".sessions"):
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
 
 
 def with_data(content):
     fd, path = tempfile.mkstemp(suffix=".jsonl")
     with os.fdopen(fd, "w") as f:
         f.write(content)
-    return path
+    return _register_file(path)
 
 
 MSG1 = json.dumps({"id": 1, "sender": "alice", "recipient": "bob",
@@ -276,7 +408,7 @@ srv.stop()
 # 5. storage failures -> -32603, read and write paths separately.
 # Write: data file under a nonexistent parent reads as empty, so the
 # post reaches the append and fails there ("storage write failed").
-srv = Server(os.path.join(tempfile.mkdtemp(), "nope", "data.jsonl"))
+srv = Server(os.path.join(temp_dir(), "nope", "data.jsonl"))
 resp, posted = srv.post(subject="nowhere")
 check("storage write failure -32603",
       resp.get("error", {}).get("code") == -32603 and posted is None
@@ -284,7 +416,7 @@ check("storage write failure -32603",
       json.dumps(resp)[:160])
 srv.stop()
 # Read: data path is a directory, read_all fails before any append.
-srv = Server(tempfile.mkdtemp())
+srv = Server(temp_dir())
 resp, posted = srv.post(subject="nowhere")
 check("storage read failure -32603",
       resp.get("error", {}).get("code") == -32603 and posted is None
@@ -294,6 +426,7 @@ srv.stop()
 
 # 6. torn tail mid-UTF-8 -> fail closed
 fd, path = tempfile.mkstemp(suffix=".jsonl")
+_register_file(path)
 raw = (MSG1 + "\n").encode() + b'{"id":2,"subject":"caf\xc3'
 with os.fdopen(fd, "wb") as f:
     f.write(raw)
@@ -305,8 +438,8 @@ check("utf8 torn tail post rejected -32603",
 resp, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
 check("utf8 torn tail read rejected -32603",
       resp.get("error", {}).get("code") == -32603, json.dumps(resp)[:160])
-srv.stop()
 check("utf8 torn file unchanged", open(path, "rb").read() == raw)
+srv.stop()
 
 # 7. outer whitespace record readable + id reserved
 path = with_data("  \t" + MSG1 + " \r\n")
@@ -407,8 +540,10 @@ status, _ = srv.call("POST", "/mcp",
 check("compat unknown session 404", status == 404, str(status))
 status, h, _ = srv.call_h("GET", "/mcp", headers={
     **sh, "Accept": "text/event-stream"})
-check("compat GET /mcp 405 Allow POST, DELETE",
-      status == 405 and "POST" in h.get("allow", ""), f"{status} {h.get('allow')}")
+check("compat GET /mcp 405 Allow POST, DELETE, OPTIONS exact",
+      status == 405
+      and header_tokens(h, "allow") == {"post", "delete", "options"},
+      f"{status} {h.get('allow')}")
 status, _ = srv.call("DELETE", "/mcp", headers=sh)
 check("compat DELETE session 204", status == 204, str(status))
 status, _ = srv.call("POST", "/mcp",
@@ -460,6 +595,23 @@ check("pr2 repeated Accept fields combine 200",
 check("pr2 repeated Accept exact q=0 + wildcard q=1 406",
       raw_ping([b"Accept: application/json;q=0",
                 b"Accept: */*;q=1"]) == 406)
+for accept, want, label in (
+        ("application/json;q=1.", 200, "q=1. valid"),
+        ("application/json;q=0;q=1", 406, "duplicate q"),
+        ("application/json;q=0. 5", 406, "space inside q value"),
+        ("application/json, */*;q=2", 406,
+         "malformed lower-specificity q"),
+        ('text/plain;note="x,application/json,y"', 406,
+         "quoted comma invents no JSON range"),
+        ('application/json;profile="example";q=0, */*;q=1', 200,
+         "media-param refusal does not match plain JSON"),
+        ('application/json;profile="example"', 406,
+         "media-param range alone does not match plain JSON"),
+):
+    status, _ = srv.call("POST", "/mcp", ping,
+                         headers={**sh, "Accept": accept})
+    check(f"pr2-r2 Accept {label} {want}", status == want,
+          f"{status} {accept}")
 check("pr2 duplicate Origin allowed+foreign 403",
       raw_ping([b"Accept: application/json",
                 b"Origin: http://127.0.0.1:9999",
@@ -516,6 +668,14 @@ status, _ = srv.call("POST", "/mcp",
 check("pr2 terminated session stays 404 after restart",
       status == 404, str(status))
 srv.stop()
+
+_temp_snapshot = list(_TEMP_FILES) + [p + ".sessions"
+                                      for p in _TEMP_FILES] \
+    + list(_TEMP_DIRS)
+cleanup_temps()
+check("temp fixtures cleaned up (data, .sessions, dirs)",
+      not any(os.path.exists(p) for p in _temp_snapshot),
+      str([p for p in _temp_snapshot if os.path.exists(p)]))
 
 print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
       else f"ALL PASS ({CHECKS[0]} checks)")

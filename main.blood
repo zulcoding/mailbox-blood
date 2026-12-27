@@ -803,13 +803,15 @@ fn single_header(h: HeaderValues) -> Option<str> {
     }
 }
 
-// qvalue in thousandths (0..1000), or -1 when malformed. Accepts
-// exactly the RFC 9110 forms: 0, 0.xxx (1-3 digits), 1, 1.000.
+// qvalue in thousandths (0..1000), or -1 when malformed. RFC 9110
+// qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3"0" ] ), so
+// "0.", "1.", "0.5" and "1.000" are valid; "00", ".5", "0.0000",
+// "1.001" and "2" are not.
 fn parse_qvalue(rest: str) -> i64 {
-    if rest == "0" {
+    if rest == "0" || rest == "0." {
         return 0
     }
-    if rest == "1" {
+    if rest == "1" || rest == "1." {
         return 1000
     }
     if rest.len() < 3 || rest.len() > 5 || rest.byte(1) != 46 {
@@ -838,16 +840,111 @@ fn parse_qvalue(rest: str) -> i64 {
     }
 }
 
+fn is_token_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+        || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
+        || b == 96 || b == 124 || b == 126
+}
+
+fn valid_token(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_token_char(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// A parameter value is a token or a well-formed quoted-string
+// (qdtext / quoted-pair only, closing quote at the very end).
+fn valid_param_value(s: str) -> bool {
+    if valid_token(s.clone()) {
+        return true
+    }
+    if s.len() < 2 || s.byte(0) != 34 || s.byte(s.len() - 1) != 34 {
+        return false
+    }
+    let i: u64 = 1
+    while i + 1 < s.len() {
+        let b = s.byte(i)
+        if b == 92 {
+            i += 1
+            if i + 1 >= s.len() {
+                return false
+            }
+            let e = s.byte(i)
+            if !(e == 9 || e == 32 || (e >= 33 && e <= 126) || e >= 128) {
+                return false
+            }
+        } else if !(b == 9 || b == 32 || b == 33 || (b >= 35 && b <= 91)
+            || (b >= 93 && b <= 126) || b >= 128)
+        {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Split on a delimiter that is not inside a quoted-string, honouring
+// quoted-pair escapes, so note="x,application/json" stays one
+// parameter instead of inventing a JSON media range. The bool is
+// false on an unterminated quoted-string.
+fn split_quoted(s: str, delim: u8) -> (bool, Vec<str>) {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let in_quote = false
+    let escaped = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_quote && b == 92 {
+            escaped = true
+        } else if b == 34 {
+            in_quote = !in_quote
+        } else if !in_quote && b == delim {
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if in_quote {
+        return (false, parts)
+    }
+    parts.push(s[start..s.len()].clone())
+    (true, parts)
+}
+
 // Accept handling: absent header allows anything (legacy clients);
 // a present header must allow the media type we will return, else
 // 406. Repeated Accept fields combine into one list (RFC 9110).
 // The MOST SPECIFIC matching media range decides (exact > type/* >
 // */*), so "application/json;q=0, */*;q=1" refuses JSON and
 // "application/json;q=0.5, */*;q=0" allows it, in either order.
-// Contradictory ranges at the same specificity, a malformed q, or
-// a non-UTF-8 Accept fail closed. POST returns application/json
-// only, so an Accept of only text/event-stream is refused instead
-// of silently returning JSON.
+// Parsing is structural and quote-aware: commas/semicolons inside a
+// quoted parameter do not split ranges/parameters, whitespace is
+// only trimmed around a parameter (BWS), never inside its value
+// ("q=0. 5" is malformed, "q = 0.5" is not), and a duplicate q (or
+// duplicate parameter name) is malformed. Parameters before the
+// weight are media-type parameters: a range carrying them matches
+// only a representation with those parameters, and ours has none,
+// so "application/json;profile=example;q=0, */*;q=1" allows plain
+// JSON via the wildcard; parameters after the weight are accept
+// extensions and do not affect matching. A malformed range anywhere
+// in the list (bad media type, bad/duplicate parameter, bad q,
+// unterminated quote), contradictory ranges at the same specificity,
+// an empty list, or a non-UTF-8 Accept fail closed; empty list
+// elements are ignored per RFC 9110 list rules. POST returns
+// application/json only, so an Accept of only text/event-stream is
+// refused instead of silently returning JSON.
 fn accept_allows(accept: HeaderValues, media: str) -> bool {
     if !accept.present {
         return true
@@ -860,10 +957,50 @@ fn accept_allows(accept: HeaderValues, media: str) -> bool {
     let best_spec: i64 = -1
     let best_refused = false
     let best_positive = false
+    let malformed_any = false
     for value in accept.values {
-        for part in value.split(",") {
-            let params = part.split(";")
+        let (list_ok, parts) = split_quoted(value.clone(), 44)
+        if !list_ok {
+            malformed_any = true
+            continue
+        }
+        for part in parts {
+            if part.trim().len() == 0 {
+                continue
+            }
+            let (segs_ok, params) = split_quoted(part.clone(), 59)
+            if !segs_ok {
+                malformed_any = true
+                continue
+            }
             let token = lower_ascii(params[0].trim().clone())
+            // Validate type "/" subtype (or */*, type/*).
+            let slash: i64 = -1
+            let slashes: u64 = 0
+            let i: u64 = 0
+            while i < token.len() {
+                if token.byte(i) == 47 {
+                    slash = i.to_i64()
+                    slashes += 1
+                }
+                i += 1
+            }
+            let range_malformed = false
+            if slashes != 1 || slash <= 0 {
+                range_malformed = true
+            } else {
+                let type_part = token[0..slash.to_u64()].clone()
+                let subtype = token[(slash + 1).to_u64()..token.len()].clone()
+                if type_part == "*" {
+                    if subtype != "*" {
+                        range_malformed = true
+                    }
+                } else if !valid_token(type_part)
+                    || !(subtype == "*" || valid_token(subtype))
+                {
+                    range_malformed = true
+                }
+            }
             let spec: i64 = if token == media {
                 2
             } else if token == wild {
@@ -873,37 +1010,84 @@ fn accept_allows(accept: HeaderValues, media: str) -> bool {
             } else {
                 -1
             }
-            if spec < 0 {
-                continue
-            }
             let q: i64 = 1000
-            let malformed = false
-            let i: u64 = 1
-            while i < params.len() {
-                // Compact "q = 0" / "q= 0" spellings before matching.
-                let lowered = lower_ascii(params[i].trim().clone())
-                let compact_bytes: Vec<u8> = []
-                let k: u64 = 0
-                while k < lowered.len() {
-                    let b = lowered.byte(k)
-                    if b != 32 && b != 9 {
-                        compact_bytes.push(b)
-                    }
-                    k += 1
+            let seen_q = false
+            let has_media_params = false
+            let seen_names: Vec<str> = []
+            let p: u64 = 1
+            while p < params.len() {
+                let seg = params[p].trim().clone()
+                if seg.len() == 0 {
+                    range_malformed = true
+                    p += 1
+                    continue
                 }
-                let param = try { std.text.from_utf8_slice(compact_bytes)? } catch { _ => "" }
-                if param.starts_with("q=") {
-                    let parsed = parse_qvalue(param[2..param.len()].clone())
+                let eq: i64 = -1
+                let j: u64 = 0
+                while j < seg.len() {
+                    if seg.byte(j) == 61 {
+                        eq = j.to_i64()
+                        break
+                    }
+                    j += 1
+                }
+                if eq < 0 {
+                    // Bare parameter: only a valueless accept
+                    // extension after the weight is grammatical.
+                    let name = lower_ascii(seg.clone())
+                    if !valid_token(name.clone()) || name == "q" || !seen_q {
+                        range_malformed = true
+                    }
+                    for seen in seen_names {
+                        if seen == name {
+                            range_malformed = true
+                        }
+                    }
+                    seen_names.push(name)
+                    p += 1
+                    continue
+                }
+                let name = lower_ascii(seg[0..eq.to_u64()].trim().clone())
+                let pvalue = seg[(eq + 1).to_u64()..seg.len()].trim().clone()
+                if !valid_token(name.clone()) {
+                    range_malformed = true
+                }
+                for seen in seen_names {
+                    if seen == name {
+                        range_malformed = true
+                    }
+                }
+                seen_names.push(name.clone())
+                if name == "q" {
+                    if seen_q {
+                        range_malformed = true
+                    }
+                    seen_q = true
+                    let parsed = parse_qvalue(pvalue)
                     if parsed < 0 {
-                        malformed = true
+                        range_malformed = true
                     } else {
                         q = parsed
                     }
+                } else {
+                    if !valid_param_value(pvalue) {
+                        range_malformed = true
+                    }
+                    if !seen_q {
+                        has_media_params = true
+                    }
                 }
-                i += 1
+                p += 1
             }
-            let refused = malformed || q == 0
-            let positive = !malformed && q > 0
+            if range_malformed {
+                malformed_any = true
+                continue
+            }
+            if spec < 0 || has_media_params {
+                continue
+            }
+            let refused = q == 0
+            let positive = q > 0
             if spec > best_spec {
                 best_spec = spec
                 best_refused = refused
@@ -918,7 +1102,7 @@ fn accept_allows(accept: HeaderValues, media: str) -> bool {
             }
         }
     }
-    best_spec >= 0 && best_positive && !best_refused
+    !malformed_any && best_spec >= 0 && best_positive && !best_refused
 }
 
 // Origin validation (DNS-rebinding defence, spec MUST): absent
@@ -1277,7 +1461,7 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
                     return http.Outcome.Reply(refusal)
                 }
                 let h = cors_headers(single_header(header_values(req, "Origin")))
-                h.push("Allow: POST, DELETE\r\n")
+                h.push("Allow: POST, DELETE, OPTIONS\r\n")
                 http.Outcome.Reply(json_response_h(405, "{\"error\":\"no server-initiated SSE stream on /mcp\"}", h))
             }
             4 => {

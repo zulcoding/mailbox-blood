@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (52 checks) and `compat_probe.py` (157 checks). Performance numbers below are Oracle arm64.
+`regression.py` (60 checks) and `compat_probe.py` (205 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -27,7 +27,7 @@ MCP over HTTP (JSON-RPC 2.0, hand-rolled on `pkg/http` `http.Exchange` +
   - `list(recipient?, limit=20)` → summaries (id/sender/recipient/subject/acked)
   - `ack_message(id)` → `{id,acked:true}` (idempotent, `already:true` on
     repeat; unknown id → tool `isError`); publishes SSE `ack` event
-- `GET /mcp` — **405** (`Allow: POST, DELETE`): no server-initiated
+- `GET /mcp` — **405** (`Allow: POST, DELETE, OPTIONS`): no server-initiated
   MCP SSE stream; `DELETE /mcp` terminates a session (**204**);
   `OPTIONS /mcp` is CORS preflight for browser clients
 - `GET /events` — Bearer auth; **live** SSE stream (`Outcome.Sse` +
@@ -77,8 +77,11 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
 - `Accept` on POST must allow `application/json` (GET:
   `text/event-stream`) else `406` (POST replies are JSON, never
   SSE); most specific media range wins (`application/json;q=0,
-  */*;q=1` → 406 either order), repeated Accept fields combine,
-  malformed/empty/non-UTF-8 Accept fails closed; DELETE has no
+  */*;q=1` → 406 either order), repeated Accept fields combine;
+  parsing is structural/quote-aware RFC 9110 (`q=1.` valid, duplicate
+  or malformed `q` anywhere fails closed, quoted parameters never
+  invent ranges, media-parameter ranges do not match the plain
+  representation); empty/non-UTF-8 Accept fails closed; DELETE has no
   Accept requirement; non-JSON `Content-Type` → `415`; absent
   Accept allowed for legacy clients
 - `Origin`: absent allowed; present must be loopback or an exact
@@ -144,16 +147,18 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (52 checks) covers torn-tail rejection (ASCII and
+`regression.py` (60 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
 failure (append path) `-32603`, and the PR #2 header matrix (DELETE
 Accept, Accept specificity/repeated fields, duplicate/non-UTF-8
 Origin + protocol, blank allowlist, session/tombstone restart
-persistence). `compat_probe.py` binary mode is 157 checks (76
-default + 76 strict + 1 occupied-port identity + 4 restart); both
-scripts print their exact count.
+persistence, RFC 9110 Accept structure, exact `Allow` tokens,
+listener-ownership-before-write, temp-fixture cleanup).
+`compat_probe.py` binary mode is 205 checks (99 default + 99 strict
++ 2 occupied-port identity incl. delayed child + 4 restart
++ 1 URL-mode CLI-token); both scripts print their exact count.
 
 ## Bench 2026-12-27, measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)

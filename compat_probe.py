@@ -12,12 +12,15 @@ Usage:
   compat_probe.py <mailbox-blood-binary>   spawn disposable loopback
                                            instances (dummy token,
                                            temp data, free ports with
-                                           own-instance identity check,
+                                           listener-ownership proof
+                                           before any request,
                                            inherited strict/allowlist
                                            env cleared; default mode +
                                            MAILBOX_BLOOD_REQUIRE_SESSION=1
-                                           strict mode + restart
-                                           session-persistence)
+                                           strict mode + identity
+                                           (incl. delayed child) +
+                                           restart persistence +
+                                           URL-mode CLI-token)
   compat_probe.py http://127.0.0.1:PORT [token]
                                            probe an already-running
                                            DUMMY instance (strict-mode
@@ -30,6 +33,7 @@ lifecycle version negotiation.
 import http.client
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -49,6 +53,13 @@ def check(label, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  {detail}" if detail else ""))
     if not cond:
         FAILURES.append(label)
+
+
+def header_tokens(headers, name):
+    """Exact comma-separated header tokens, case-normalized.
+    Substring checks would accept Vary: X-Origin or Allow: XPOST."""
+    return {t.strip().lower() for t in headers.get(name, "").split(",")
+            if t.strip()}
 
 
 class Client:
@@ -136,10 +147,13 @@ def session_headers(sid, version="2025-06-18"):
 def probe(cli, strict=False):
     tag = "strict" if strict else "default"
     ping_body = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+    # Raw fixtures must use the configured (possibly CLI-supplied)
+    # token, exactly like ordinary requests -- not the module default.
+    auth_line = f"Authorization: Bearer {cli.token}".encode()
 
     def raw_ping(sid, extra):
         return cli.raw("POST", [
-            f"Authorization: Bearer {TOKEN}".encode(),
+            auth_line,
             b"Content-Type: application/json",
             f"Mcp-Session-Id: {sid}".encode(),
             b"MCP-Protocol-Version: 2025-06-18",
@@ -169,8 +183,7 @@ def probe(cli, strict=False):
     # the session) must expose both negotiated headers via CORS.
     status, hc, resp = cli.initialize(
         "2025-06-18", headers={"Origin": "http://127.0.0.1:9999"})
-    exposed = {t.strip().lower() for t in
-               hc.get("access-control-expose-headers", "").split(",")}
+    exposed = header_tokens(hc, "access-control-expose-headers")
     check(f"[{tag}] CORS initialize issues session + protocol header",
           status == 200
           and hc.get("mcp-session-id", "").startswith("mb-")
@@ -179,7 +192,7 @@ def probe(cli, strict=False):
           f"{status} {hc.get('mcp-session-id')}")
     check(f"[{tag}] CORS initialize expose/allow-origin/Vary",
           hc.get("access-control-allow-origin") == "http://127.0.0.1:9999"
-          and "origin" in hc.get("vary", "").lower()
+          and header_tokens(hc, "vary") == {"origin"}
           and exposed == {"mcp-session-id", "mcp-protocol-version"},
           f"{hc.get('access-control-allow-origin')} "
           f"expose={hc.get('access-control-expose-headers')} "
@@ -308,6 +321,50 @@ def probe(cli, strict=False):
                                      "Accept": "application/json;q=2, */*;q=1"})
     check(f"[{tag}] Accept malformed q on exact range 406",
           status == 406, str(status))
+    # RFC 9110 Accept structure: qvalue grammar, duplicate/malformed
+    # q anywhere fails closed, quoted parameters never invent ranges,
+    # media parameters do not match our parameterless representation,
+    # accept extensions after the weight do not affect matching.
+    for accept, want, label in (
+            ("application/json;q=1.", 200, "q=1. valid"),
+            ("application/json;q=0.", 406, "q=0. refuses"),
+            ("application/json;q=0;q=1", 406, "duplicate q 0 then 1"),
+            ("application/json;q=1;q=0", 406, "duplicate q 1 then 0"),
+            ("application/json;q=0. 5", 406, "space inside q value"),
+            ("application/json, */*;q=2", 406,
+             "malformed lower-specificity q"),
+            ("text/plain;q=2, application/json", 406,
+             "malformed non-matching q"),
+            ('text/plain;note="x,application/json,y"', 406,
+             "quoted comma invents no JSON range"),
+            ('text/plain;note="x\\",application/json,y"', 406,
+             "escaped quote in quoted comma"),
+            ('application/json;profile="example";q=0, */*;q=1', 200,
+             "media-param refusal does not match plain JSON"),
+            ('application/json;profile="example"', 406,
+             "media-param range alone does not match plain JSON"),
+            ('application/json;q=1;note="a;b,c"', 200,
+             "quoted comma/semicolon accept extension"),
+            ("application/json; q = 0.5", 200, "BWS around q"),
+            ("APPLICATION/JSON;Q=1", 200, "case-insensitive media/q"),
+            ('application/json;q="1"', 406, "quoted q"),
+            ("application/json;q=1.001", 406, "q above 1"),
+            ("application/json;q=0.0000", 406, "q too many digits"),
+            ('text/plain;note="unterminated, application/json', 406,
+             "unterminated quoted parameter"),
+            ("application/json;profile=a;profile=b;q=0, */*;q=1", 406,
+             "duplicate media parameter"),
+            ("application/json;q=1;foo", 200, "bare accept extension"),
+            ("application/json;foo;q=1", 406, "bare media parameter"),
+            ("application/json,, */*;q=0", 200,
+             "empty list element ignored"),
+            ("*/json, */*;q=1", 406, "malformed media range"),
+    ):
+        status, _, _ = cli.call(
+            "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers={**session_headers(sid), "Accept": accept})
+        check(f"[{tag}] Accept {label} {want}", status == want,
+              f"{status} {accept}")
     # Repeated Accept fields combine into one list.
     check(f"[{tag}] repeated Accept fields combine (SSE + JSON) 200",
           raw_ping(sid, [b"Accept: text/event-stream",
@@ -345,10 +402,9 @@ def probe(cli, strict=False):
     check(f"[{tag}] loopback Origin allowed + CORS echo/expose",
           status == 200
           and h6.get("access-control-allow-origin") == "http://127.0.0.1:9999"
-          and {t.strip().lower() for t in
-               h6.get("access-control-expose-headers", "").split(",")}
+          and header_tokens(h6, "access-control-expose-headers")
           == {"mcp-session-id", "mcp-protocol-version"}
-          and "origin" in h6.get("vary", "").lower(),
+          and header_tokens(h6, "vary") == {"origin"},
           f"{status} {h6.get('access-control-allow-origin')}")
     status, _, _ = cli.rpc("tools/list", headers={
         **session_headers(sid), "Origin": "https://evil.example.com"})
@@ -371,7 +427,7 @@ def probe(cli, strict=False):
           == {"authorization", "content-type", "accept",
               "mcp-session-id", "mcp-protocol-version"}
           and h7.get("access-control-allow-origin") == "http://localhost:3000"
-          and "origin" in h7.get("vary", "").lower(),
+          and header_tokens(h7, "vary") == {"origin"},
           f"{status} {h7.get('access-control-allow-headers')}")
     status, _, _ = cli.call("OPTIONS", headers={
         "Origin": "https://evil.example.com"}, token=None)
@@ -400,7 +456,7 @@ def probe(cli, strict=False):
                          b"Origin:"]) == 403)
     check(f"[{tag}] duplicate MCP-Protocol-Version identical 400",
           cli.raw("POST", [
-              f"Authorization: Bearer {TOKEN}".encode(),
+              auth_line,
               b"Content-Type: application/json",
               b"Accept: application/json",
               f"Mcp-Session-Id: {sid}".encode(),
@@ -409,7 +465,7 @@ def probe(cli, strict=False):
           ], ping_body)[0] == 400)
     check(f"[{tag}] duplicate MCP-Protocol-Version valid+unsupported 400",
           cli.raw("POST", [
-              f"Authorization: Bearer {TOKEN}".encode(),
+              auth_line,
               b"Content-Type: application/json",
               b"Accept: application/json",
               f"Mcp-Session-Id: {sid}".encode(),
@@ -418,7 +474,7 @@ def probe(cli, strict=False):
           ], ping_body)[0] == 400)
     check(f"[{tag}] non-UTF-8 MCP-Protocol-Version 400",
           cli.raw("POST", [
-              f"Authorization: Bearer {TOKEN}".encode(),
+              auth_line,
               b"Content-Type: application/json",
               b"Accept: application/json",
               f"Mcp-Session-Id: {sid}".encode(),
@@ -426,7 +482,7 @@ def probe(cli, strict=False):
           ], ping_body)[0] == 400)
     check(f"[{tag}] duplicate Mcp-Session-Id 400",
           cli.raw("POST", [
-              f"Authorization: Bearer {TOKEN}".encode(),
+              auth_line,
               b"Content-Type: application/json",
               b"Accept: application/json",
               f"Mcp-Session-Id: {sid}".encode(),
@@ -435,7 +491,7 @@ def probe(cli, strict=False):
           ], ping_body)[0] == 400)
     check(f"[{tag}] non-UTF-8 Mcp-Session-Id 400",
           cli.raw("POST", [
-              f"Authorization: Bearer {TOKEN}".encode(),
+              auth_line,
               b"Content-Type: application/json",
               b"Accept: application/json",
               b"Mcp-Session-Id: mb-\xff",
@@ -443,8 +499,8 @@ def probe(cli, strict=False):
           ], ping_body)[0] == 400)
     check(f"[{tag}] duplicate Authorization 401",
           cli.raw("POST", [
-              f"Authorization: Bearer {TOKEN}".encode(),
-              f"Authorization: Bearer {TOKEN}".encode(),
+              auth_line,
+              auth_line,
               b"Content-Type: application/json",
               b"Accept: application/json",
               f"Mcp-Session-Id: {sid}".encode(),
@@ -452,7 +508,7 @@ def probe(cli, strict=False):
           ], ping_body)[0] == 401)
     check(f"[{tag}] duplicate Content-Type 415",
           cli.raw("POST", [
-              f"Authorization: Bearer {TOKEN}".encode(),
+              auth_line,
               b"Content-Type: application/json",
               b"Content-Type: application/json",
               b"Accept: application/json",
@@ -474,9 +530,10 @@ def probe(cli, strict=False):
     # --- GET /mcp (405, no server-initiated stream) ---
     status, h8, _ = cli.call("GET", headers={
         **session_headers(sid), "Accept": "text/event-stream"})
-    check(f"[{tag}] GET /mcp 405 + Allow POST, DELETE",
-          status == 405 and "POST" in h8.get("allow", "")
-          and "DELETE" in h8.get("allow", ""),
+    check(f"[{tag}] GET /mcp 405 + Allow POST, DELETE, OPTIONS",
+          status == 405
+          and {t.upper() for t in header_tokens(h8, "allow")}
+          == {"POST", "DELETE", "OPTIONS"},
           f"{status} allow={h8.get('allow')}")
     status, _, _ = cli.call("GET", headers={
         "Mcp-Session-Id": "mb-" + "3" * 32, "Accept": "text/event-stream"})
@@ -504,7 +561,8 @@ def probe(cli, strict=False):
     status, h9, _ = cli.call("POST", body={"jsonrpc": "2.0", "id": 1,
                                            "method": "ping"}, token=None)
     check(f"[{tag}] unauthenticated 401 + WWW-Authenticate Bearer",
-          status == 401 and "Bearer" in h9.get("www-authenticate", ""),
+          status == 401
+          and h9.get("www-authenticate", "").strip().lower() == "bearer",
           f"{status} {h9.get('www-authenticate')}")
 
     # --- DELETE termination ---
@@ -548,25 +606,78 @@ def free_port():
     return port
 
 
+def _listener_inodes(port):
+    """Inodes of LISTEN sockets on `port` from /proc/net/tcp{,6}."""
+    inodes = set()
+    seen_table = False
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        seen_table = True
+        for row in rows:
+            fields = row.split()
+            if len(fields) < 10 or fields[3] != "0A":  # LISTEN
+                continue
+            if int(fields[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(fields[9])
+    if not seen_table:
+        raise RuntimeError(
+            "/proc/net/tcp unavailable: spawned mode needs Linux "
+            "/proc to prove listener ownership before writing")
+    return inodes
+
+
+def _child_socket_inodes(pid):
+    inodes = set()
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return inodes
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            inodes.add(target[8:-1])
+    return inodes
+
+
+def _owns_listener(proc, port):
+    """True only when the sole listener on `port` is the child's."""
+    listeners = _listener_inodes(port)
+    return len(listeners) == 1 and bool(
+        listeners & _child_socket_inodes(proc.pid))
+
+
 class Spawned:
     """Disposable dummy instance on a free loopback port.
 
-    Readiness is identity-checked, not just /healthz 200: the
-    spawned child must still be alive and an initialize against
-    the port must record its session in THIS instance's temp
-    .sessions file. If an unrelated instance already occupies the
-    port (child fails to bind, or the session lands elsewhere),
-    the attempt is discarded and retried on a new free port --
-    the probe never runs against someone else's instance.
+    Ownership is proven BEFORE any request is sent, state-changing
+    or not: the sole LISTEN socket on the port (via /proc/net/tcp)
+    must be owned by the spawned child (via /proc/<pid>/fd). While
+    the listener is absent or belongs to someone else -- including
+    a slow child that has not attempted its bind yet -- nothing is
+    sent; the attempt waits for the child to own the port or exit
+    (bind failure), then retries on a new free port. Only after
+    that proof does an initialize run, and it must still record
+    its session in THIS instance's temp .sessions file. An
+    occupier is therefore never written to, however slow the
+    child starts.
     Inherited MAILBOX_BLOOD_REQUIRE_SESSION / _ALLOWED_ORIGINS are
     cleared and the mode is set explicitly for both children, so
     a strict shell env cannot turn the "default" instance strict.
     """
 
-    def __init__(self, binary, strict=False, data=None, extra_env=None):
+    def __init__(self, binary, strict=False, data=None, extra_env=None,
+                 token=TOKEN):
         self.binary = binary
         self.strict = strict
         self.extra_env = extra_env or {}
+        self.token = token
         self.owns_data = data is None
         if data is None:
             fd, data = tempfile.mkstemp(suffix=".jsonl")
@@ -595,7 +706,7 @@ class Spawned:
             env = dict(os.environ)
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
-            env.update(MAILBOX_BLOOD_TOKEN=TOKEN,
+            env.update(MAILBOX_BLOOD_TOKEN=self.token,
                        MAILBOX_BLOOD_DATA=self.data,
                        MAILBOX_BLOOD_PORT=str(self.port),
                        MAILBOX_BLOOD_HEARTBEAT_MS="1000",
@@ -618,49 +729,69 @@ class Spawned:
         raise RuntimeError(f"could not spawn own instance: {last_err}")
 
     def _wait_identity(self):
-        cli = Client(self.port)
+        # Phase 1: prove listener ownership before sending anything.
         deadline = time.time() + 10
-        while time.time() < deadline:
+        while True:
             if self.proc.poll() is not None:
                 raise RuntimeError(
                     f"child exited rc={self.proc.returncode} "
                     f"(port {self.port} occupied?)")
+            listeners = _listener_inodes(self.port)
+            owned = listeners & _child_socket_inodes(self.proc.pid)
+            if len(listeners) == 1 and owned:
+                break
+            if owned:
+                raise RuntimeError(
+                    f"multiple listeners on port {self.port}; "
+                    "cannot prove sole ownership")
+            if time.time() >= deadline:
+                raise RuntimeError(
+                    f"child never owned listener on {self.port} "
+                    "(no request was sent)")
+            time.sleep(0.02)
+        # Phase 2: our own instance answers /healthz (non-mutating).
+        cli = Client(self.port, self.token)
+        deadline = time.time() + 10
+        while True:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"child exited rc={self.proc.returncode} after bind")
             try:
                 status, _, body = cli.call("GET", "/healthz", token=None)
             except OSError:
+                if time.time() >= deadline:
+                    raise RuntimeError(
+                        f"server on {self.port} did not answer healthz")
                 time.sleep(0.05)
                 continue
-            if status != 200 or "mailbox-blood" not in body:
-                raise RuntimeError(f"unexpected /healthz {status} {body[:80]}")
-            # Settle before any state-changing request: if an
-            # unrelated instance owned the port, our child fails
-            # to bind and exits (rc=1) within this window, so we
-            # discard the attempt without mutating that instance.
-            settle_end = time.time() + 0.3
-            while time.time() < settle_end:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(
-                        f"child exited rc={self.proc.returncode} "
-                        f"(port {self.port} owned by unrelated instance)")
-                time.sleep(0.02)
-            # Identity: initialize must write into our .sessions file.
-            status, h, _ = cli.initialize("2025-06-18")
-            sid = h.get("mcp-session-id", "")
-            if status != 200 or not sid:
-                raise RuntimeError(f"identity initialize {status}")
             try:
-                with open(self.data + ".sessions") as f:
-                    recorded = f.read()
-            except OSError:
-                recorded = ""
-            if f"+{sid} " not in recorded:
-                raise RuntimeError(
-                    "port answered by an unrelated instance "
-                    "(session not in own .sessions file)")
-            if self.proc.poll() is not None:
-                raise RuntimeError("child exited after identity check")
-            return
-        raise RuntimeError(f"server on {self.port} did not start")
+                health = json.loads(body)
+            except ValueError:
+                health = {}
+            if status != 200 or health.get("service") != "mailbox-blood" \
+                    or health.get("status") != "ok":
+                raise RuntimeError(f"unexpected /healthz {status} {body[:80]}")
+            break
+        # Phase 3: re-verify ownership immediately before the first
+        # state-changing request, then identity via own .sessions.
+        if not _owns_listener(self.proc, self.port):
+            raise RuntimeError("listener ownership lost before initialize")
+        status, h, _ = cli.initialize("2025-06-18")
+        sid = h.get("mcp-session-id", "")
+        if status != 200 or not sid:
+            raise RuntimeError(f"identity initialize {status}")
+        try:
+            with open(self.data + ".sessions") as f:
+                recorded = f.read().splitlines()
+        except OSError:
+            recorded = []
+        if not any(line.split(" ")[0] == f"+{sid}" for line in recorded):
+            raise RuntimeError(
+                "port answered by an unrelated instance "
+                "(session not in own .sessions file)")
+        if self.proc.poll() is not None or not _owns_listener(
+                self.proc, self.port):
+            raise RuntimeError("child/ownership lost after identity check")
 
     def _kill(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -688,8 +819,10 @@ def identity_probe(binary):
     """
     occupier = Spawned(binary, strict=False)
     try:
-        with open(occupier.data + ".sessions") as f:
+        with open(occupier.data + ".sessions", "rb") as f:
             before = f.read()
+        with open(occupier.data, "rb") as f:
+            data_before = f.read()
         real_free_port = free_port
         calls = [0]
 
@@ -703,14 +836,48 @@ def identity_probe(binary):
         finally:
             globals()["free_port"] = real_free_port
         try:
-            with open(occupier.data + ".sessions") as f:
+            with open(occupier.data + ".sessions", "rb") as f:
                 after = f.read()
+            with open(occupier.data, "rb") as f:
+                data_after = f.read()
             check("[identity] occupied port retries, occupier untouched",
                   victim.port != occupier.port and after == before
+                  and data_after == data_before
                   and victim.proc.poll() is None,
                   f"occupier={occupier.port} own={victim.port}")
         finally:
             victim.stop()
+        # Deterministic delayed-start fixture: the child sleeps
+        # 0.8s before exec (well past any settle window), so a
+        # probe that writes before proving ownership would mutate
+        # the occupier. Ours sends nothing until the child owns
+        # the listener; the delayed bind fails, it retries, and
+        # the occupier's files stay byte-identical.
+        fd, wrapper = tempfile.mkstemp(suffix=".sh")
+        with os.fdopen(fd, "w") as f:
+            f.write("#!/bin/sh\nsleep 0.8\nexec "
+                    + shlex.quote(os.path.abspath(binary)) + ' "$@"\n')
+        os.chmod(wrapper, 0o755)
+        calls[0] = 0
+        globals()["free_port"] = rigged_free_port
+        try:
+            delayed = Spawned(wrapper, strict=False)
+        finally:
+            globals()["free_port"] = real_free_port
+            os.unlink(wrapper)
+        try:
+            with open(occupier.data + ".sessions", "rb") as f:
+                after = f.read()
+            with open(occupier.data, "rb") as f:
+                data_after = f.read()
+            check("[identity] delayed child (0.8s) vs occupier: "
+                  "untouched, retries on own port",
+                  delayed.port != occupier.port and after == before
+                  and data_after == data_before
+                  and delayed.proc.poll() is None,
+                  f"occupier={occupier.port} own={delayed.port}")
+        finally:
+            delayed.stop()
     finally:
         occupier.stop()
 
@@ -754,6 +921,25 @@ def persistence_probe(binary):
         srv.stop()
 
 
+def url_mode_probe(binary):
+    """Documented URL mode with a non-default CLI token: ordinary
+    AND raw fixtures must both use it (raw used to hardcode the
+    module default, so valid raw checks got 401)."""
+    other = "other-dummy-token"
+    srv = Spawned(binary, strict=False, token=other)
+    try:
+        run = subprocess.run(
+            [sys.executable, os.path.abspath(__file__),
+             f"http://127.0.0.1:{srv.port}", other],
+            capture_output=True, text=True, timeout=180)
+        check("[url-mode] CLI token used for ordinary + raw requests",
+              run.returncode == 0 and "RESULT ALL PASS" in run.stdout,
+              (run.stdout.strip().splitlines() or [""])[-1]
+              if run.returncode == 0 else run.stdout[-400:])
+    finally:
+        srv.stop()
+
+
 def main():
     print("compat_probe: SIMULATOR of MCP client wire behaviour "
           "(not Dot/Gemini/ChatGPT/Muse live; dummy token, loopback)")
@@ -777,6 +963,7 @@ def main():
             srv.stop()
         identity_probe(target)
         persistence_probe(target)
+        url_mode_probe(target)
     print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
           else f"ALL PASS ({CHECKS[0]} checks)")
     sys.exit(1 if FAILURES else 0)

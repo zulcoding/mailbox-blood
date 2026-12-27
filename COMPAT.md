@@ -46,7 +46,7 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   deployment should use is unproven until a real client is tested.
 - **`notifications/initialized`** (and any notification): **202**,
   no body, session validated first (unknown session → 404, not 202).
-- **GET /mcp**: **405** with `Allow: POST, DELETE` — no
+- **GET /mcp**: **405** with `Allow: POST, DELETE, OPTIONS` — no
   server-initiated MCP SSE stream. Live mailbox events exist only
   on the non-MCP `GET /events` stream; MCP clients will not see
   server notifications/requests. A GET whose `Accept` refuses
@@ -65,9 +65,19 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   cannot take. The most specific matching media range decides
   (exact > `type/*` > `*/*`): `application/json;q=0, */*;q=1`
   refuses JSON and `application/json;q=0.5, */*;q=0` allows it, in
-  either order; repeated Accept fields combine into one list;
-  contradictory same-specificity ranges, malformed `q`, empty, and
-  non-UTF-8 Accept fail closed (406). Absent Accept is allowed for
+  either order; repeated Accept fields combine into one list.
+  Parsing is structural and quote-aware (RFC 9110): `q=1.`/`q=0.`
+  are valid qvalues, whitespace is trimmed only around a parameter
+  (`q = 0.5` valid, `q=0. 5` malformed), a duplicate `q` or other
+  duplicate parameter, and a malformed range anywhere in the list
+  fail closed; commas/semicolons inside a quoted parameter never
+  invent a media range; parameters before the weight are media-type
+  parameters, so `application/json;profile="example";q=0, */*;q=1`
+  allows plain JSON via the wildcard (our representation carries
+  no such parameter), while parameters after the weight are accept
+  extensions; empty list elements are ignored. Contradictory
+  same-specificity ranges, empty, and non-UTF-8 Accept also fail
+  closed (406). Absent Accept is allowed for
   legacy clients. Non-JSON `Content-Type` on POST → **415**
   (`application/json; charset=...` is fine).
 - **Origin** (DNS-rebinding defence): absent Origin (non-browser
@@ -153,16 +163,23 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **157 checks** at this head (76 default + 76 strict
-+ 1 occupied-port identity + 4 restart persistence; the probe
-prints its own exact count, `RESULT ALL PASS (157 checks)`).
-Spawned instances use free loopback ports with an own-instance
-identity check (child alive after settle + initialize recorded in
-the instance's own `.sessions` file; an occupied port retries on
-a new port without touching the occupier), and inherited
-`MAILBOX_BLOOD_REQUIRE_SESSION` / `MAILBOX_BLOOD_ALLOWED_ORIGINS`
-are cleared with the mode set explicitly per child. URL mode runs
-the 76 default-mode checks only.
+Binary mode is **205 checks** at this head (99 default + 99 strict
++ 2 occupied-port identity + 4 restart persistence + 1 URL-mode
+CLI-token; the probe prints its own exact count,
+`RESULT ALL PASS (205 checks)`). Spawned instances use free
+loopback ports and prove listener ownership before sending any
+request: the sole LISTEN socket on the port (`/proc/net/tcp`) must
+belong to the spawned child (`/proc/<pid>/fd`); while it is absent
+or foreign — including a child delayed 0.8s before binding, the
+deterministic identity fixture — nothing is sent, the bind-failed
+child exits, and the attempt retries on a new port with the
+occupier's data/session files byte-identical. Only then does
+initialize run, and it must record in the instance's own
+`.sessions` file. Inherited `MAILBOX_BLOOD_REQUIRE_SESSION` /
+`MAILBOX_BLOOD_ALLOWED_ORIGINS` are cleared with the mode set
+explicitly per child. URL mode runs the 99 default-mode checks
+only, and its CLI token is used for raw fixtures too (proven
+against a non-default dummy token in binary mode).
 
 ## What a real-client proof would take (Rizky gate)
 
