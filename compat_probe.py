@@ -1669,8 +1669,7 @@ def identity_probe(binary):
     try:
         with open(occupier.data + ".sessions", "rb") as f:
             before = f.read()
-        with open(occupier.data, "rb") as f:
-            data_before = f.read()
+        data_before = db_bytes(occupier.data)
         real_free_port = free_port
         calls = [0]
 
@@ -1686,8 +1685,7 @@ def identity_probe(binary):
         try:
             with open(occupier.data + ".sessions", "rb") as f:
                 after = f.read()
-            with open(occupier.data, "rb") as f:
-                data_after = f.read()
+            data_after = db_bytes(occupier.data)
             check("[identity] occupied port retries, occupier untouched",
                   victim.port != occupier.port and after == before
                   and data_after == data_before
@@ -1704,8 +1702,7 @@ def identity_probe(binary):
                 occupier.port, victim.token).initialize("2025-06-18")
             with open(occupier.data + ".sessions", "rb") as f:
                 after = f.read()
-            with open(occupier.data, "rb") as f:
-                data_after = f.read()
+            data_after = db_bytes(occupier.data)
             check("[identity] replacement without spawn token "
                   "cannot be written (401, files unchanged)",
                   status == 401 and no_issuance_ok(hh)
@@ -1734,8 +1731,7 @@ def identity_probe(binary):
         try:
             with open(occupier.data + ".sessions", "rb") as f:
                 after = f.read()
-            with open(occupier.data, "rb") as f:
-                data_after = f.read()
+            data_after = db_bytes(occupier.data)
             check("[identity] delayed child (0.8s) vs occupier: "
                   "untouched, retries on own port",
                   delayed.port != occupier.port and after == before
@@ -2332,16 +2328,14 @@ def _replacement_handoff(binary, srv, token):
     orig_port, orig_data = srv.port, srv.data
     with open(orig_data + ".sessions", "rb") as f:
         orig_sessions = f.read()
-    with open(orig_data, "rb") as f:
-        orig_messages = f.read()
+    orig_messages = db_bytes(orig_data)
     replacement = None
     try:
         srv.stop(cleanup=False)
         replacement = Spawned(binary, strict=False, port=orig_port)
         with open(replacement.data + ".sessions", "rb") as f:
             repl_sessions = f.read()
-        with open(replacement.data, "rb") as f:
-            repl_messages = f.read()
+        repl_messages = db_bytes(replacement.data)
         run = subprocess.run(
             [sys.executable, os.path.abspath(__file__),
              "--expect-unauthorized",
@@ -2349,12 +2343,10 @@ def _replacement_handoff(binary, srv, token):
             capture_output=True, text=True, timeout=180)
         with open(replacement.data + ".sessions", "rb") as f:
             repl_sessions_after = f.read()
-        with open(replacement.data, "rb") as f:
-            repl_messages_after = f.read()
+        repl_messages_after = db_bytes(replacement.data)
         with open(orig_data + ".sessions", "rb") as f:
             orig_sessions_after = f.read()
-        with open(orig_data, "rb") as f:
-            orig_messages_after = f.read()
+        orig_messages_after = db_bytes(orig_data)
         return {"replacement": replacement, "run": run,
                 "orig_sessions": orig_sessions,
                 "orig_messages": orig_messages,
