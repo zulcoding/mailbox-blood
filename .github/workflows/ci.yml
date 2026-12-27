@@ -1,0 +1,50 @@
+name: ci
+
+# Honest scope: the Blood 0.0.24 toolchain has no pinned, checksummed
+# installer artifact we can reproduce on a GitHub runner (upstream
+# install.sh tracks HEAD), so CI does NOT compile main.blood.
+# `blood check` + the ~55-assert smoke/bench are verified on Oracle
+# arm64 (see README/COMPARE.md). CI guards what it can really check:
+# smoke script syntax, required files, pinned-version docs, secret scan.
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Smoke script compiles
+        run: python3 -m py_compile smoke_bench.py
+      - name: Required files present
+        run: |
+          for f in main.blood package.blood README.md COMPARE.md AGENTS.md LICENSE smoke_bench.py; do
+            test -s "$f" || { echo "missing/empty: $f"; exit 1; }
+          done
+      - name: Toolchain version pinned in docs
+        run: |
+          grep -q "0.0.24" README.md
+          grep -q "65b46083" README.md
+          grep -q "spike" AGENTS.md
+      - name: Secret scan (no real credentials in repo)
+        run: |
+          if grep -RInE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
+              --exclude-dir=.git .; then
+            echo "possible secret found"; exit 1
+          fi
+          echo "secret scan clean"
+      - name: JSON-RPC surface documented
+        run: |
+          for code in 32700 32600 32601 32602 32603; do
+            grep -q "$code" README.md || { echo "error code $code undocumented"; exit 1; }
+            grep -q "$code" main.blood || { echo "error code $code not in main.blood"; exit 1; }
+          done

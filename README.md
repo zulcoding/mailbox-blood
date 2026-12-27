@@ -2,7 +2,12 @@
 
 Experimental mailbox MCP server in the Blood language. Spike only — Blood is
 pre-alpha (0.0.24 tested, #65b46083), TLS/crypto unaudited, adoption WATCH.
-The live mailbox stays on Bun (mailbox.rizeva.my.id); this never touches it.
+The live mailbox stays on Python/FastMCP + SQLite (mailbox.rizeva.my.id);
+this never touches it. Head-to-head numbers: [COMPARE.md](COMPARE.md).
+CI note: GitHub CI cannot reproducibly install the pinned Blood 0.0.24
+toolchain (upstream installer tracks HEAD), so CI checks the smoke
+script, docs pins and secret scan only — `blood check` + smoke/bench are
+verified on Oracle arm64, not in CI.
 
 ## What it does
 
