@@ -909,6 +909,16 @@ class Server:
                 pass
 
 
+def db_bytes(path, *, missing_ok=False):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        if missing_ok:
+            return None  # Distinct from a newly created empty file.
+        raise
+
+
 def with_data(content):
     if not content:
         # A fresh database starts at an absent path in a private dir.
@@ -1794,8 +1804,7 @@ with Server(path) as srv:
               and jsonrpc_error_ok(batch[1], 27, -32603)
               and no_issuance_ok(h),
               f"{status} {data[:160]}")
-        with open(path, "rb") as f:
-            messages_before15 = f.read()
+        messages_before15 = db_bytes(path, missing_ok=True)
         status, h, data = srv.call_h("POST", "/mcp", [
             {"jsonrpc": "2.0", "method": "tools/call",
              "params": {"name": "post_message",
@@ -1823,8 +1832,7 @@ with Server(path) as srv:
     # envelope; the message file must also be byte-identical.
     _, ghost = srv.tool("read_inbox",
                         {"recipient": "store-ghost", "limit": 10})
-    with open(path, "rb") as f:
-        messages_after15 = f.read()
+    messages_after15 = db_bytes(path, missing_ok=True)
     check("pr2-r5 batch healthy after recovery; broken-store "
           "notification post never executed",
           status == 200 and json_media_ok(h_batch)
@@ -2166,11 +2174,6 @@ check("bsqlite ack idempotent already:true, unknown isError",
                           "id": 999999, "acked": False},
       f"{ack_again} {ack_unknown}")
 srv.stop()
-
-def db_bytes(path):
-    with open(path, "rb") as f:
-        return f.read()
-
 
 def storage_error(reply, detail):
     resp, payload = reply

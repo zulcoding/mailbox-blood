@@ -1432,6 +1432,14 @@ class _ProtocolSpawn(RuntimeError):
     first-response defect disappear."""
 
 
+def db_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None  # A newly created empty file is a detectable change.
+
+
 class Spawned:
     """Disposable dummy instance on a free loopback port.
 
@@ -2081,8 +2089,7 @@ def store_failure_probe(binary):
             # post notification must NOT execute against the
             # unvalidated session (ghost inbox + message file
             # byte-identical below).
-            with open(srv.data, "rb") as f:
-                messages_before = f.read()
+            messages_before = db_bytes(srv.data)
             status, h, data = cli.call("POST", body=[
                 {"jsonrpc": "2.0", "method": "tools/call",
                  "params": {"name": "post_message",
@@ -2117,8 +2124,7 @@ def store_failure_probe(binary):
             "arguments": {"recipient": "store-ghost", "limit": 10}},
             headers=session_headers(sid))
         ghost = tool_text_json(resp)
-        with open(srv.data, "rb") as f:
-            messages_after = f.read()
+        messages_after = db_bytes(srv.data)
         check("[store] batch healthy after recovery (ids correlated); "
               "broken-store notification post never executed",
               status == 200 and json_media_ok(h_batch)
@@ -2441,8 +2447,7 @@ def url_mode_probe(binary, expected_checks):
         # live dummy instance's files stay byte-identical too.
         with open(srv.data + ".sessions", "rb") as f:
             sessions_before = f.read()
-        with open(srv.data, "rb") as f:
-            data_before = f.read()
+        data_before = db_bytes(srv.data)
         listener = CountingListener()
         try:
             cport = listener.port
@@ -2479,8 +2484,7 @@ def url_mode_probe(binary, expected_checks):
             connections = listener.close()
         with open(srv.data + ".sessions", "rb") as f:
             sessions_after = f.read()
-        with open(srv.data, "rb") as f:
-            data_after = f.read()
+        data_after = db_bytes(srv.data)
         check("[url-mode] rejected targets sent zero requests "
               "(counting listener + files byte-identical)",
               connections == 0
