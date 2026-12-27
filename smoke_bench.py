@@ -1,49 +1,79 @@
 #!/usr/bin/env python3
-"""Smoke + c1 bench for mailbox-blood spike. Stdlib only.
+"""Smoke + bench for mailbox-blood (JSON-RPC 2.0 + live SSE). Stdlib only.
 
-Usage: smoke_bench.py [base_url] [token] [n]
+Usage:
+  smoke_bench.py --seed <data_file>         write 1000-message bob fixture
+  smoke_bench.py [base_url] [token] [n]     full smoke, SSE live, bench c1+c10
+  smoke_bench.py --persist-check [base_url] [token]
+      after a restart: the smoke message must still be readable + acked
+
+Server must run with MAILBOX_BLOOD_HEARTBEAT_MS=1000 (heartbeat assert
+waits 3s) and MAILBOX_BLOOD_DATA pointing at the seeded fixture file.
+
 Defaults: http://127.0.0.1:18110 dummy-token 1000
+Bench fixture: server data file pre-seeded with 1000 messages to bob,
+body 64B (see README). Read/list bench runs before post bench so the
+fixture stays ~1000 lines for reads.
 """
 import http.client
 import json
+import socket
 import statistics
 import sys
+import threading
 import time
 import urllib.parse
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18110"
-TOKEN = sys.argv[2] if len(sys.argv) > 2 else "dummy-token"
-N = int(sys.argv[3]) if len(sys.argv) > 3 else 1000
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+PERSIST = "--persist-check" in sys.argv
+BASE = ARGS[0] if len(ARGS) > 0 else "http://127.0.0.1:18110"
+TOKEN = ARGS[1] if len(ARGS) > 1 else "dummy-token"
+N = int(ARGS[2]) if len(ARGS) > 2 else 1000
 u = urllib.parse.urlparse(BASE)
+FAILURES = []
 
 
-def conn():
-    return http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+def check(label, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + label + (f"  {detail}" if detail else ""))
+    if not cond:
+        FAILURES.append(label)
 
 
-def call(c, method, path, body=None, token=TOKEN):
+def conn(timeout=10):
+    return http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+
+
+def raw(c, method, path, payload=None, token=TOKEN):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    payload = json.dumps(body) if body is not None else None
     c.request(method, path, payload, headers)
     r = c.getresponse()
-    data = r.read().decode()
-    return r.status, data
+    return r.status, r.read().decode()
 
 
-def rpc(c, method, params=None, rid=1):
-    body = {"jsonrpc": "2.0", "id": rid, "method": method}
+def call(c, method, path, body=None, token=TOKEN):
+    return raw(c, method, path, json.dumps(body) if body is not None else None, token)
+
+
+def rpc(c, method, params=None, rid=1, omit_id=False):
+    body = {"jsonrpc": "2.0", "method": method}
+    if not omit_id:
+        body["id"] = rid
     if params is not None:
         body["params"] = params
     status, data = call(c, "POST", "/mcp", body)
-    return status, json.loads(data) if data else {}
+    return status, json.loads(data) if data else None
 
 
 def tool(c, name, args, rid=1):
     status, resp = rpc(c, "tools/call", {"name": name, "arguments": args}, rid)
     text = resp["result"]["content"][0]["text"]
-    return status, json.loads(text)
+    return status, resp, json.loads(text)
+
+
+def err_code(resp):
+    return resp.get("error", {}).get("code") if isinstance(resp, dict) else None
 
 
 def pct(xs, p):
@@ -51,37 +81,362 @@ def pct(xs, p):
     return xs[min(len(xs) - 1, int(len(xs) * p))]
 
 
-def main():
+# ---------- SSE ----------
+
+class Sse:
+    def __init__(self, path="/events", token=TOKEN):
+        self.sock = socket.create_connection((u.hostname, u.port), timeout=10)
+        req = (f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\n"
+               f"Authorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n")
+        self.sock.sendall(req.encode())
+        self.buf = b""
+        self.head = self._read_until(b"\r\n\r\n", 10)
+        self.status = int(self.head.split(b" ")[1])
+
+    def _read_until(self, marker, timeout):
+        self.sock.settimeout(timeout)
+        while marker not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                break
+            self.buf += chunk
+        head, _, rest = self.buf.partition(marker)
+        self.buf = rest
+        return head
+
+    def read_event(self, timeout=5):
+        """Next SSE frame (text) or None on timeout. Heartbeat comments returned too."""
+        try:
+            frame = self._read_until(b"\n\n", timeout)
+        except (socket.timeout, TimeoutError):
+            return None
+        return frame.decode(errors="replace")
+
+    def read_message_event(self, timeout=5):
+        """Next frame carrying data:, skipping heartbeat comments."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            frame = self.read_event(max(0.1, deadline - time.time()))
+            if frame is None:
+                return None
+            if "data:" in frame:
+                return frame
+        return None
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def smoke():
     c = conn()
-    print("healthz", call(c, "GET", "/healthz", token=None))
-    print("unauth mcp", call(c, "POST", "/mcp", {}, token=None))
-    print("initialize", rpc(c, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}))
+    status, data = call(c, "GET", "/healthz", token=None)
+    check("healthz", status == 200 and json.loads(data)["status"] == "ok", data)
+    status, _ = call(c, "POST", "/mcp", {}, token=None)
+    check("unauth /mcp 401", status == 401, str(status))
+    status, _ = call(c, "GET", "/events", token=None)
+    check("unauth /events 401", status == 401, str(status))
+
+    status, resp = rpc(c, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                        "clientInfo": {"name": "smoke", "version": "0"}})
+    check("initialize", status == 200 and resp["result"]["serverInfo"]["name"] == "mailbox-blood")
+    status, resp = rpc(c, "ping", rid="ping-1")
+    check("ping id string preserved", resp["id"] == "ping-1" and resp["result"] == {})
     status, resp = rpc(c, "tools/list")
-    print("tools/list", status, [t["name"] for t in resp["result"]["tools"]])
-    print("post", tool(c, "post_message", {"sender": "alice", "recipient": "bob", "subject": "hello", "body": "roundtrip body"}))
-    print("read_inbox bob", tool(c, "read_inbox", {"recipient": "bob", "limit": 5}))
-    print("list", tool(c, "list", {"limit": 5}))
-    print("events", call(c, "GET", "/events"))
+    names = [t["name"] for t in resp["result"]["tools"]]
+    check("tools/list", names == ["post_message", "read_inbox", "list", "ack_message"], str(names))
+
+    # post -> read -> list, acked=false, then ack -> true everywhere
+    _, _, posted = tool(c, "post_message", {"sender": "alice", "recipient": "bob",
+                                            "subject": "hello-smoke", "body": "roundtrip body"})
+    check("post_message", posted["subject"] == "hello-smoke" and posted["acked"] is False, json.dumps(posted))
+    mid = posted["id"]
+    _, _, inbox = tool(c, "read_inbox", {"recipient": "bob", "limit": 5})
+    mine = [m for m in inbox["messages"] if m["id"] == mid]
+    check("read_inbox roundtrip acked=false", len(mine) == 1 and mine[0]["acked"] is False)
+    _, _, listing = tool(c, "list", {"recipient": "bob", "limit": 5})
+    mine = [m for m in listing["messages"] if m["id"] == mid]
+    check("list summary acked=false", len(mine) == 1 and mine[0]["acked"] is False and "body" not in mine[0])
+    _, _, acked = tool(c, "ack_message", {"id": mid})
+    check("ack_message", acked == {"id": mid, "acked": True}, json.dumps(acked))
+    _, _, inbox = tool(c, "read_inbox", {"recipient": "bob", "limit": 5})
+    mine = [m for m in inbox["messages"] if m["id"] == mid]
+    check("read_inbox acked=true after ack", len(mine) == 1 and mine[0]["acked"] is True)
+    _, _, listing = tool(c, "list", {"recipient": "bob", "limit": 5})
+    mine = [m for m in listing["messages"] if m["id"] == mid]
+    check("list acked=true after ack", len(mine) == 1 and mine[0]["acked"] is True)
+    _, _, again = tool(c, "ack_message", {"id": mid})
+    check("ack idempotent", again.get("already") is True and again["acked"] is True, json.dumps(again))
+    _, resp, missing = tool(c, "ack_message", {"id": 999999999})
+    check("ack not found isError", resp["result"]["isError"] is True and missing["acked"] is False)
+
+    # ---- JSON-RPC errors ----
+    def raw_rpc(payload):
+        status, data = raw(c, "POST", "/mcp", payload)
+        return status, json.loads(data) if data else None
+
+    _, resp = raw_rpc("nope")
+    check("parse error -32700", err_code(resp) == -32700 and resp["id"] is None, json.dumps(resp))
+    _, resp = raw_rpc("{} {}")
+    check("trailing data -32700", err_code(resp) == -32700)
+    _, resp = raw_rpc("")
+    check("empty body -32700", err_code(resp) == -32700)
+    _, resp = raw_rpc('{"jsonrpc":"1.0","id":7,"method":"ping"}')
+    check("jsonrpc!=2.0 -32600 id kept", err_code(resp) == -32600 and resp["id"] == 7)
+    _, resp = raw_rpc('{"jsonrpc":"2.0","id":8}')
+    check("missing method -32600", err_code(resp) == -32600 and resp["id"] == 8)
+    _, resp = raw_rpc('{"jsonrpc":"2.0","id":9,"method":1}')
+    check("method not string -32600", err_code(resp) == -32600 and resp["id"] == 9)
+    _, resp = raw_rpc('{"jsonrpc":"2.0","id":true,"method":"ping"}')
+    check("id bool -32600", err_code(resp) == -32600 and resp["id"] is None)
+    _, resp = raw_rpc("[]")
+    check("empty batch -32600 single", err_code(resp) == -32600 and isinstance(resp, dict))
+    _, resp = raw_rpc('[1,{"jsonrpc":"2.0","id":2,"method":"ping"}]')
+    check("batch invalid element -32600 + ping", isinstance(resp, list) and len(resp) == 2
+          and err_code(resp[0]) == -32600 and resp[1]["id"] == 2, json.dumps(resp))
+    _, resp = rpc(c, "no/such", rid=11)
+    check("method not found -32601", err_code(resp) == -32601 and resp["id"] == 11)
+
+    bad_params = [
+        ("tools/call no params", {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}),
+        ("params array", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": []}),
+        ("no tool name", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"arguments": {}}}),
+        ("unknown tool", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "nope", "arguments": {}}}),
+        ("no arguments", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list"}}),
+        ("arguments array", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "list", "arguments": []}}),
+        ("post missing body", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "post_message", "arguments": {"sender": "a", "recipient": "b", "subject": "s"}}}),
+        ("post sender number", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "post_message", "arguments": {"sender": 1, "recipient": "b", "subject": "s", "body": "x"}}}),
+        ("post empty recipient", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "post_message", "arguments": {"sender": "a", "recipient": "", "subject": "s", "body": "x"}}}),
+        ("read missing recipient", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "read_inbox", "arguments": {}}}),
+        ("limit negative", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "list", "arguments": {"limit": -1}}}),
+        ("limit string", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "list", "arguments": {"limit": "5"}}}),
+        ("ack missing id", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "ack_message", "arguments": {}}}),
+        ("ack id string", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "ack_message", "arguments": {"id": "3"}}}),
+    ]
+    for label, payload in bad_params:
+        _, resp = raw_rpc(json.dumps(payload))
+        check(f"invalid params -32602: {label}", err_code(resp) == -32602,
+              json.dumps(resp)[:120])
+
+    # id preservation: number, null (present, not a notification)
+    _, resp = rpc(c, "ping", rid=42)
+    check("id number preserved", resp["id"] == 42)
+    status, data = raw(c, "POST", "/mcp", '{"jsonrpc":"2.0","id":null,"method":"ping"}')
+    check("id null present -> response", status == 200 and json.loads(data)["id"] is None)
+
+    # notifications: no response, 202; side effects still happen
+    status, resp = rpc(c, "ping", omit_id=True)
+    check("notification ping 202 no body", status == 202 and resp is None, str(status))
+    status, resp = rpc(c, "notifications/initialized", omit_id=True)
+    check("notifications/initialized 202", status == 202 and resp is None)
+    status, resp = rpc(c, "unknown/method", omit_id=True)
+    check("unknown notification 202 (no -32601)", status == 202 and resp is None)
+    status, resp = rpc(c, "tools/call", {"name": "post_message", "arguments": {
+        "sender": "alice", "recipient": "carol", "subject": "via-notification", "body": "b"}}, omit_id=True)
+    check("notification tools/call 202", status == 202 and resp is None)
+    _, _, inbox = tool(c, "read_inbox", {"recipient": "carol", "limit": 5})
+    check("notification post stored", any(m["subject"] == "via-notification" for m in inbox["messages"]))
+
+    # batch: mixed request + notification; all-notification batch
+    batch = [
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "ping"},
+        {"jsonrpc": "2.0", "id": "two", "method": "tools/call", "params": {
+            "name": "post_message", "arguments": {
+                "sender": "alice", "recipient": "bob", "subject": "batch-post", "body": "b"}}},
+    ]
+    status, data = call(c, "POST", "/mcp", batch)
+    resp = json.loads(data)
+    check("batch mixed -> 2 responses", status == 200 and isinstance(resp, list) and len(resp) == 2
+          and resp[0]["id"] == 1 and resp[1]["id"] == "two", data[:160])
+    _, resp = rpc(c, "notifications/unknown", rid=77)
+    check("notifications/* with id -32601 id kept", err_code(resp) == -32601 and resp["id"] == 77,
+          json.dumps(resp))
+    status, data = call(c, "POST", "/mcp", [
+        {"jsonrpc": "2.0", "method": "ping"},
+        {"jsonrpc": "2.0", "id": 78, "method": "notifications/unknown"},
+        {"jsonrpc": "2.0", "id": 79, "method": "ping"}])
+    resp = json.loads(data)
+    check("batch notification + id-bearing notifications/* + ping",
+          isinstance(resp, list) and len(resp) == 2
+          and err_code(resp[0]) == -32601 and resp[0]["id"] == 78 and resp[1]["id"] == 79,
+          data[:160])
+    status, data = call(c, "POST", "/mcp", [{"jsonrpc": "2.0", "method": "ping"},
+                                            {"jsonrpc": "2.0", "method": "notifications/initialized"}])
+    check("batch all notifications 202 no body", status == 202 and data == "", f"{status} {data!r}")
+    c.close()
+    return mid
+
+
+def sse_smoke():
+    c = conn()
+    sse = Sse()
+    check("sse subscribe 200", sse.status == 200, sse.head.decode(errors="replace").split("\r\n")[0])
+    check("sse content-type", b"text/event-stream" in sse.head.lower())
+    time.sleep(0.2)  # let subscription register before posting
+
+    lat = []
+    for i in range(10):
+        t0 = time.perf_counter()
+        tool(c, "post_message", {"sender": "alice", "recipient": "bob",
+                                 "subject": f"sse-live-{i}", "body": "live"})
+        frame = sse.read_message_event(timeout=5)
+        lat.append((time.perf_counter() - t0) * 1000)
+        if frame is None or f"sse-live-{i}" not in frame:
+            check(f"sse event {i} received", False, repr(frame))
+            break
+    else:
+        check("sse live events x10 from other conn", True,
+              f"latency median={statistics.median(lat):.3f}ms max={max(lat):.3f}ms all={[round(x,2) for x in lat]}")
+
+    # ack event too
+    _, _, posted = tool(c, "post_message", {"sender": "alice", "recipient": "bob",
+                                            "subject": "sse-ack-target", "body": "b"})
+    frame = sse.read_message_event(timeout=5)
+    tool(c, "ack_message", {"id": posted["id"]})
+    frame = sse.read_message_event(timeout=5)
+    check("sse ack event", frame is not None and "event: ack" in frame and '"acked":true' in frame, repr(frame))
+
+    # heartbeat: server run with MAILBOX_BLOOD_HEARTBEAT_MS=1000.
+    # Strict: must see the actual ": keepalive" comment line; an empty
+    # frame (EOF) or any other frame does not count.
+    deadline = time.time() + 3
+    frame = None
+    while time.time() < deadline:
+        got = sse.read_event(timeout=max(0.1, deadline - time.time()))
+        if got is None or got == "":
+            break
+        if any(line.strip() == ": keepalive" for line in got.splitlines()):
+            frame = got
+            break
+    check("sse heartbeat : keepalive comment", frame is not None, repr(frame))
+    sse.close()
+
+    # recipient filter + disconnect cleanup
+    sse_bob = Sse("/events?recipient=bob")
+    check("sse subscribe ?recipient=bob", sse_bob.status == 200)
+    time.sleep(0.2)
+    tool(c, "post_message", {"sender": "alice", "recipient": "alice",
+                             "subject": "not-for-bob", "body": "b"})
+    frame = sse_bob.read_message_event(timeout=0.6)
+    check("sse recipient filter excludes alice post", frame is None, repr(frame))
+    tool(c, "post_message", {"sender": "alice", "recipient": "bob",
+                             "subject": "for-bob", "body": "b"})
+    frame = sse_bob.read_message_event(timeout=5)
+    check("sse recipient filter includes bob post", frame is not None and "for-bob" in frame, repr(frame))
+    sse_bob.close()
+    time.sleep(0.3)
+    tool(c, "post_message", {"sender": "alice", "recipient": "bob",
+                             "subject": "after-disconnect", "body": "b"})
+    status, _ = call(c, "GET", "/healthz", token=None)
+    check("server ok after sse disconnect + post", status == 200)
     c.close()
 
-    # Bench c1 keep-alive: post_message then read_inbox, N each.
-    for label, name, args in [
-        ("post_message", "post_message", {"sender": "bench", "recipient": "bench-inbox", "subject": "b", "body": "x" * 64}),
-        ("read_inbox", "read_inbox", {"recipient": "bench-inbox", "limit": 5}),
-    ]:
+
+def bench_one(label, fn, clients, n):
+    per = n // clients
+    times = []
+    errors = []
+    lock = threading.Lock()
+
+    def worker():
         c = conn()
-        times = []
-        t0 = time.perf_counter()
-        for i in range(N):
-            s = time.perf_counter()
-            status, _ = tool(c, name, args, rid=i)
-            assert status == 200, (label, status)
-            times.append((time.perf_counter() - s) * 1000)
-        wall = time.perf_counter() - t0
-        c.close()
-        print(f"bench {label} c1 n={N} p50={statistics.median(times):.3f}ms "
-              f"p99={pct(times, 0.99):.3f}ms mean={statistics.mean(times):.3f}ms rps={N / wall:.0f}")
+        local = []
+        try:
+            for i in range(per):
+                s = time.perf_counter()
+                fn(c, i)
+                local.append((time.perf_counter() - s) * 1000)
+        except Exception as e:  # timeout/assert/conn: cell is invalid
+            with lock:
+                errors.append(f"{type(e).__name__}: {e}")
+        finally:
+            c.close()
+            with lock:
+                times.extend(local)
+
+    threads = [threading.Thread(target=worker) for _ in range(clients)]
+    t0 = time.perf_counter()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    wall = time.perf_counter() - t0
+    total = per * clients
+    if errors or len(times) != total:
+        check(f"bench {label} c{clients} complete", False,
+              f"completed {len(times)}/{total} errors={errors[:3]}")
+        return
+    print(f"bench {label} c{clients} n={total} p50={statistics.median(times):.3f}ms "
+          f"p99={pct(times, 0.99):.3f}ms mean={statistics.mean(times):.3f}ms rps={total / wall:.0f}")
+
+
+def bench():
+    def healthz(c, i):
+        status, _ = call(c, "GET", "/healthz", token=None)
+        assert status == 200
+
+    def read(c, i):
+        status, _, out = tool(c, "read_inbox", {"recipient": "bob", "limit": 5}, rid=i)
+        assert status == 200 and out["count"] >= 1000
+
+    def listing(c, i):
+        status, _, out = tool(c, "list", {"recipient": "bob", "limit": 5}, rid=i)
+        assert status == 200 and out["count"] >= 1000
+
+    def post(c, i):
+        status, _, out = tool(c, "post_message", {"sender": "bench", "recipient": "bob",
+                                                  "subject": "b", "body": "x" * 64}, rid=i)
+        assert status == 200 and out["id"] > 0
+
+    bench_one("healthz", healthz, 1, N)
+    bench_one("read_inbox limit=5", read, 1, N)
+    bench_one("list limit=5", listing, 1, N)
+    bench_one("read_inbox limit=5", read, 10, N)
+    bench_one("list limit=5", listing, 10, N)
+    bench_one("post_message body64", post, 1, N)
+    bench_one("post_message body64", post, 10, N)
+
+
+def persist_check():
+    c = conn()
+    _, _, inbox = tool(c, "read_inbox", {"recipient": "bob", "limit": 10000})
+    mine = [m for m in inbox["messages"] if m["subject"] == "hello-smoke"]
+    check("persist: hello-smoke readable after restart, acked=true",
+          len(mine) == 1 and mine[0]["acked"] is True, f"count={inbox['count']}")
+    c.close()
+
+
+def seed(path):
+    with open(path, "w") as f:
+        for i in range(1, 1001):
+            f.write(json.dumps({"id": i, "sender": "seed", "recipient": "bob",
+                                "subject": f"seed-{i}", "body": "x" * 64,
+                                "acked": False}) + "\n")
+    print(f"seeded 1000 messages to bob in {path}")
 
 
 if __name__ == "__main__":
-    main()
+    if "--seed" in sys.argv:
+        seed(sys.argv[sys.argv.index("--seed") + 1])
+        sys.exit(0)
+    if PERSIST:
+        persist_check()
+    else:
+        smoke()
+        sse_smoke()
+        bench()
+    print("RESULT", "FAIL " + ",".join(FAILURES) if FAILURES else "ALL PASS")
+    sys.exit(1 if FAILURES else 0)

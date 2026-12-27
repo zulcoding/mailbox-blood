@@ -1,13 +1,7 @@
 namespace mb
 
-@derive(std.Json)
-pub struct Msg {
-    pub id: u64
-    pub sender: str
-    pub recipient: str
-    pub subject: str
-    pub body: str
-}
+// mailbox-blood: MCP over HTTP (JSON-RPC 2.0) + live SSE, hand-rolled on
+// pkg/http Exchange/SseHub. Spike only; dummy token; JSONL storage.
 
 fn token() -> str needs { std.sys.Env } {
     std.sys.Env.var("MAILBOX_BLOOD_TOKEN") ?? "dummy-token"
@@ -17,12 +11,100 @@ fn data_path() -> str needs { std.sys.Env } {
     std.sys.Env.var("MAILBOX_BLOOD_DATA") ?? "mailbox.jsonl"
 }
 
-fn read_all() -> str needs { std.sys.Fs, std.sys.Env } {
-    let path = data_path()
-    let got = try { std.sys.Fs.read_text(path)? } catch {
-        _ => return ""
+fn port() -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("MAILBOX_BLOOD_PORT") ?? ""
+    let n = try { std.text.parse_u64(raw)? } catch { _ => 0 }
+    if n > 0 && n < 65536 { n.to_u16() } else { 18110 }
+}
+
+// ---------- storage (append-only JSONL; ack = {"ack":<id>} record) ----------
+
+// .None = storage unreadable (e.g. torn mid-UTF-8 tail makes read_text
+// fail Malformed): callers must fail closed (-32603), never treat it as
+// an empty mailbox and reuse ids. Missing file = genuinely empty.
+fn read_all() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let present = try { std.sys.Fs.exists(data_path())? } catch { _ => return .None }
+    if !present {
+        return .Some("")
     }
-    got
+    try { .Some(std.sys.Fs.read_text(data_path())?) } catch { _ => .None }
+}
+
+// Classify one JSONL line consistently everywhere (load, ack, allocator):
+// (valid, ack_id, msg_id). A message must be a JSON object covering the
+// whole line with id>0 and string sender/recipient/subject/body. An ack
+// record is an object with ack>0 and no message id; whitespace variants
+// like {"ack" : 1} parse the same as {"ack":1}. Anything else is invalid
+// (e.g. a torn final line from a crashed append).
+fn classify(line_in: str) -> (bool, u64, u64) {
+    // Trim outer whitespace: a restored record may carry spaces/tabs/CR
+    // around the JSON object; it must stay readable and reserve its id.
+    let lo: u64 = 0
+    let hi: u64 = line_in.len()
+    while lo < hi && (line_in.byte(lo) == 32 || line_in.byte(lo) == 9 || line_in.byte(lo) == 13) {
+        lo += 1
+    }
+    while hi > lo && (line_in.byte(hi - 1) == 32 || line_in.byte(hi - 1) == 9 || line_in.byte(hi - 1) == 13) {
+        hi -= 1
+    }
+    let line = line_in[lo..hi].clone()
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+    let k = try { cur.kind()? } catch { _ => return (false, 0, 0) }
+    if !(k is .Object) {
+        return (false, 0, 0)
+    }
+    let raw = try { cur.raw()? } catch { _ => return (false, 0, 0) }
+    if raw.len != line.len() {
+        return (false, 0, 0)
+    }
+    let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
+    if mid > 0 {
+        let ok = req_str(cur, "sender") is .Some(_)
+            && req_str(cur, "recipient") is .Some(_)
+            && req_str(cur, "subject") is .Some(_)
+            && req_str(cur, "body") is .Some(_)
+        return (ok, 0, if ok { mid } else { 0 })
+    }
+    let ack = try { cur.u64_or("ack", 0)? } catch { _ => 0 }
+    if ack > 0 {
+        return (true, ack, 0)
+    }
+    (false, 0, 0)
+}
+
+// Append one record. A damaged (torn) tail is rejected before appending,
+// so a post never reports success for a record glued onto a broken line.
+// A valid final record missing its newline is repaired with a separator.
+fn append_line(line: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let existing = read_all() ?? return false
+    let prefix = ""
+    if existing.len() > 0 && !existing.ends_with("\n") {
+        let tail = existing.clone()
+        let last_nl: i64 = -1
+        let i: u64 = 0
+        while i < existing.len() {
+            if existing.byte(i) == 10 {
+                last_nl = i.to_i64()
+            }
+            i += 1
+        }
+        let start = if last_nl >= 0 { (last_nl + 1).to_u64() } else { 0 }
+        tail = existing[start..existing.len()].clone()
+        let (valid, _, _) = classify(tail)
+        if !valid {
+            return false
+        }
+        prefix = "\n"
+    }
+    try {
+        let fd = std.sys.Fs.open(data_path(), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let payload = prefix.clone()
+        payload.push(line)
+        payload.push("\n")
+        std.sys.Fs.write_all(fd, payload)?
+        true
+    } catch { _ => false }
 }
 
 fn lines_of(text: str) -> Vec<str> {
@@ -35,18 +117,114 @@ fn lines_of(text: str) -> Vec<str> {
     out
 }
 
-fn rpc_result(id_raw: str, result_json: str) -> http.Response {
+struct Stored {
+    id: u64,
+    sender: str,
+    recipient: str,
+    subject: str,
+    body: str,
+    acked: bool,
+}
+
+// Parses the whole JSONL file: message records plus {"ack":id} records.
+// Phase 1: matching message lines (raw) + acked ids. Only id/recipient are
+// parsed per line; full field extraction happens for the sliced tail only.
+// filter_recipient "" = all; only_id 0 = all ids.
+fn load_lines(filter_recipient: str, only_id: u64) -> Option<(Vec<str>, Vec<u64>)>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let lines: Vec<str> = []
+    let acked_ids: Vec<u64> = []
+    let text = read_all() ?? return .None
+    for line in lines_of(text) {
+        let (valid, ack, mid) = classify(line.clone())
+        if !valid {
+            continue
+        }
+        if ack > 0 {
+            acked_ids.push(ack)
+            continue
+        }
+        if mid == 0 || (only_id > 0 && mid != only_id) {
+            continue
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+        if filter_recipient.len() > 0 {
+            let to = try { cur.str_or("recipient", "")? } catch { _ => "" }
+            if to != filter_recipient {
+                continue
+            }
+        }
+        lines.push(line.clone())
+    }
+    .Some((lines, acked_ids))
+}
+
+fn stored_of(line: str, acked_ids: Vec<u64>) -> Stored {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+    let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
+    let acked = try { cur.bool_or("acked", false)? } catch { _ => false }
+    if !acked {
+        for a in acked_ids {
+            if a == mid {
+                acked = true
+            }
+        }
+    }
+    Stored {
+        id: mid,
+        sender: try { cur.str_or("sender", "")? } catch { _ => "" },
+        recipient: try { cur.str_or("recipient", "")? } catch { _ => "" },
+        subject: try { cur.str_or("subject", "")? } catch { _ => "" },
+        body: try { cur.str_or("body", "")? } catch { _ => "" },
+        acked: acked,
+    }
+}
+
+fn msg_json(m: Stored) -> str {
+    let s = "{\"id\":"
+    s.push(std.text.show(m.id))
+    s.push(",\"sender\":")
+    s.push(std.json.encode(m.sender))
+    s.push(",\"recipient\":")
+    s.push(std.json.encode(m.recipient))
+    s.push(",\"subject\":")
+    s.push(std.json.encode(m.subject))
+    s.push(",\"body\":")
+    s.push(std.json.encode(m.body))
+    s.push(",\"acked\":")
+    s.push(if m.acked { "true" } else { "false" })
+    s.push("}")
+    s
+}
+
+fn summary_json(m: Stored) -> str {
+    let s = "{\"id\":"
+    s.push(std.text.show(m.id))
+    s.push(",\"sender\":")
+    s.push(std.json.encode(m.sender))
+    s.push(",\"recipient\":")
+    s.push(std.json.encode(m.recipient))
+    s.push(",\"subject\":")
+    s.push(std.json.encode(m.subject))
+    s.push(",\"acked\":")
+    s.push(if m.acked { "true" } else { "false" })
+    s.push("}")
+    s
+}
+
+// ---------- JSON-RPC helpers ----------
+
+fn rpc_result(id_raw: str, result_json: str) -> str {
     let s = "{\"jsonrpc\":\"2.0\",\"id\":"
     s.push(id_raw)
     s.push(",\"result\":")
     s.push(result_json)
     s.push("}")
-    let resp = http.Response.text(200, s)
-    resp.content_type = "application/json"
-    resp
+    s
 }
 
-fn rpc_error(id_raw: str, code: i64, message: str) -> http.Response {
+fn rpc_error(id_raw: str, code: i64, message: str) -> str {
     let s = "{\"jsonrpc\":\"2.0\",\"id\":"
     s.push(id_raw)
     s.push(",\"error\":{\"code\":")
@@ -54,78 +232,105 @@ fn rpc_error(id_raw: str, code: i64, message: str) -> http.Response {
     s.push(",\"message\":")
     s.push(std.json.encode(message))
     s.push("}}")
-    let resp = http.Response.text(200, s)
-    resp.content_type = "application/json"
-    resp
+    s
 }
 
-fn tool_text(id_raw: str, text: str) -> http.Response {
+fn tool_result(id_raw: str, text: str, is_error: bool) -> str {
     let result = "{\"content\":[{\"type\":\"text\",\"text\":"
     result.push(std.json.encode(text))
-    result.push("}],\"isError\":false}")
+    result.push("}],\"isError\":")
+    result.push(if is_error { "true" } else { "false" })
+    result.push("}")
     rpc_result(id_raw, result)
 }
 
 fn tools_list_json() -> str {
-    "{\"tools\":[{\"name\":\"post_message\",\"description\":\"Post a message to a recipient inbox\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sender\":{\"type\":\"string\"},\"recipient\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"sender\",\"recipient\",\"subject\",\"body\"]}},{\"name\":\"read_inbox\",\"description\":\"Read latest messages for a recipient\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"recipient\"]}},{\"name\":\"list\",\"description\":\"List message summaries, optionally by recipient\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}]}"
+    "{\"tools\":[{\"name\":\"post_message\",\"description\":\"Post a message to a recipient inbox\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sender\":{\"type\":\"string\"},\"recipient\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"sender\",\"recipient\",\"subject\",\"body\"]}},{\"name\":\"read_inbox\",\"description\":\"Read latest messages for a recipient\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"recipient\"]}},{\"name\":\"list\",\"description\":\"List message summaries, optionally by recipient\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}},{\"name\":\"ack_message\",\"description\":\"Acknowledge a message by id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}}]}"
 }
 
-fn do_post(args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Env } {
-    let sender = try { args.str_or("sender", "")? } catch { _ => "" }
-    let recipient = try { args.str_or("recipient", "")? } catch { _ => "" }
-    let subject = try { args.str_or("subject", "")? } catch { _ => "" }
-    let body = try { args.str_or("body", "")? } catch { _ => "" }
+// Field access with type checking. None = missing or wrong type.
+fn field_cursor(cur: std.json.Cursor, name: str) -> Option<std.json.Cursor> {
+    try { cur.get_field(name)? } catch { _ => .None }
+}
+
+fn req_str(cur: std.json.Cursor, name: str) -> Option<str> {
+    let f = field_cursor(cur, name) ?? return .None
+    let k = try { f.kind()? } catch { _ => return .None }
+    if !(k is .Str) {
+        return .None
+    }
+    try { .Some(f.as_str()?) } catch { _ => .None }
+}
+
+fn opt_limit(cur: std.json.Cursor) -> Option<u64> {
+    // .None here means "present but invalid"; caller checks presence first.
+    let f = field_cursor(cur, "limit") ?? return .Some(20)
+    let k = try { f.kind()? } catch { _ => return .None }
+    if !(k is .Number) {
+        return .None
+    }
+    let n = try { f.as_u64()? } catch { _ => return .None }
+    .Some(if n > 10000 { 10000 } else { n })
+}
+
+// ---------- tools ----------
+// Each returns the full JSON-RPC response string for id_raw.
+
+fn tool_post(id_raw: str, args: std.json.Cursor) -> str
+    needs { std.sys.Fs, std.sys.Env, http.SseHub }
+{
+    let sender = req_str(args, "sender") ?? return rpc_error(id_raw, -32602, "invalid params: sender (string) required")
+    let recipient = req_str(args, "recipient") ?? return rpc_error(id_raw, -32602, "invalid params: recipient (string) required")
+    let subject = req_str(args, "subject") ?? return rpc_error(id_raw, -32602, "invalid params: subject (string) required")
+    let body = req_str(args, "body") ?? return rpc_error(id_raw, -32602, "invalid params: body (string) required")
     if sender.len() == 0 || recipient.len() == 0 {
-        return "{\"error\":\"sender and recipient required\"}"
+        return rpc_error(id_raw, -32602, "invalid params: sender and recipient must be non-empty")
     }
-    let existing = read_all()
-    let count = lines_of(existing.clone()).len()
-    let msg = Msg { id: count + 1, sender: sender, recipient: recipient, subject: subject, body: body }
-    let line = std.json.encode(msg)
-    let written = try {
-        let fd = std.sys.Fs.open(data_path(), std.sys.OpenHow.Append)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let payload = line.clone()
-        payload.push("\n")
-        std.sys.Fs.write_all(fd, payload)?
-        true
-    } catch { _ => false }
-    if written {
-        line
-    } else {
-        "{\"error\":\"write failed\"}"
-    }
-}
-
-fn do_read(args: std.json.Cursor, summaries_only: bool) -> str needs { std.sys.Fs, std.sys.Env } {
-    let recipient = try { args.str_or("recipient", "")? } catch { _ => "" }
-    let limit = try { args.u64_or("limit", 20)? } catch { _ => 20 }
-    let all = lines_of(read_all())
-    let matched: Vec<str> = []
-    for line in all {
-        let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
-        let to = try { cur.str_or("recipient", "")? } catch { _ => "" }
-        if recipient.len() == 0 || to == recipient {
-            if summaries_only {
-                let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
-                let from = try { cur.str_or("sender", "")? } catch { _ => "" }
-                let subject = try { cur.str_or("subject", "")? } catch { _ => "" }
-                let item = "{\"id\":"
-                item.push(std.text.show(mid))
-                item.push(",\"sender\":")
-                item.push(std.json.encode(from))
-                item.push(",\"recipient\":")
-                item.push(std.json.encode(to))
-                item.push(",\"subject\":")
-                item.push(std.json.encode(subject))
-                item.push("}")
-                matched.push(item)
-            } else {
-                matched.push(line.clone())
-            }
+    // Allocate from validated ids only, counting ack records too: a
+    // restored {"ack" : 1} with no message must not let the next post
+    // reuse id 1 and inherit that ack.
+    let max_id: u64 = 0
+    let text = read_all() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    for line in lines_of(text) {
+        let (valid, ack, mid) = classify(line)
+        if valid && ack > max_id {
+            max_id = ack
+        }
+        if valid && mid > max_id {
+            max_id = mid
         }
     }
-    let total = matched.len()
+    let next_id = max_id + 1
+    let msg = Stored { id: next_id, sender: sender, recipient: recipient.clone(), subject: subject, body: body, acked: false }
+    let line = msg_json(msg)
+    if !append_line(line.clone()) {
+        return rpc_error(id_raw, -32603, "internal error: storage write failed")
+    }
+    let frame = http.SseFrame { event: "message", id: std.text.show(next_id), data: line.clone() }
+    let _ = http.SseHub.publish("mailbox", frame)
+    let inbox_topic = "inbox:"
+    inbox_topic.push(recipient)
+    let _ = http.SseHub.publish(inbox_topic, frame)
+    tool_result(id_raw, line, false)
+}
+
+fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let recipient: str = ""
+    if summaries_only {
+        if field_cursor(args, "recipient") is .Some(_) {
+            recipient = req_str(args, "recipient") ?? return rpc_error(id_raw, -32602, "invalid params: recipient must be a string")
+        }
+    } else {
+        recipient = req_str(args, "recipient") ?? return rpc_error(id_raw, -32602, "invalid params: recipient (string) required")
+        if recipient.len() == 0 {
+            return rpc_error(id_raw, -32602, "invalid params: recipient must be non-empty")
+        }
+    }
+    let limit = opt_limit(args) ?? return rpc_error(id_raw, -32602, "invalid params: limit must be a non-negative integer")
+    let (lines, acked_ids) = load_lines(recipient, 0) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    let total = lines.len()
     let start = if total > limit { total - limit } else { 0 }
     let out = "{\"messages\":["
     let i = start
@@ -136,92 +341,371 @@ fn do_read(args: std.json.Cursor, summaries_only: bool) -> str needs { std.sys.F
         } else {
             out.push(",")
         }
-        out.push(matched[i].clone())
+        let m = stored_of(lines[i].clone(), acked_ids)
+        out.push(if summaries_only { summary_json(m) } else { msg_json(m) })
         i += 1
     }
     out.push("],\"count\":")
     out.push(std.text.show(total))
     out.push("}")
-    out
+    tool_result(id_raw, out, false)
 }
 
-fn handle_mcp(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
-    let body = req.body_bytes()
-    let cur = std.json.Cursor.new(body)
-    let method = try { cur.str_or("method", "")? } catch { _ => "" }
-    let id_raw = try {
-        let f = cur.get_field("id")?
-        if f is .Some(idc) {
-            std.text.from_utf8_slice(idc.raw()?)?
-        } else {
-            "null"
-        }
-    } catch { _ => "null" }
-    match method {
-        "initialize" => rpc_result(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mailbox-blood\",\"version\":\"0.1.0\"}}")
-        "notifications/initialized" => http.Response.text(202, "")
-        "ping" => rpc_result(id_raw, "{}")
-        "tools/list" => rpc_result(id_raw, tools_list_json())
-        "tools/call" => {
-            let params = try { cur.field("params")? } catch { _ => return rpc_error(id_raw, -32602, "missing params") }
-            let name = try { params.str_or("name", "")? } catch { _ => "" }
-            let args = try { params.field("arguments")? } catch { _ => return rpc_error(id_raw, -32602, "missing arguments") }
-            match name {
-                "post_message" => tool_text(id_raw, do_post(args))
-                "read_inbox" => tool_text(id_raw, do_read(args, false))
-                "list" => tool_text(id_raw, do_read(args, true))
-                _ => rpc_error(id_raw, -32602, "unknown tool")
-            }
-        }
-        _ => rpc_error(id_raw, -32601, "method not found")
+fn tool_ack(id_raw: str, args: std.json.Cursor) -> str
+    needs { std.sys.Fs, std.sys.Env, http.SseHub }
+{
+    let f = field_cursor(args, "id") ?? return rpc_error(id_raw, -32602, "invalid params: id (integer) required")
+    let k = try { f.kind()? } catch { _ => return rpc_error(id_raw, -32602, "invalid params: id must be an integer") }
+    if !(k is .Number) {
+        return rpc_error(id_raw, -32602, "invalid params: id must be an integer")
+    }
+    let mid = try { f.as_u64()? } catch { _ => return rpc_error(id_raw, -32602, "invalid params: id must be a non-negative integer") }
+    if mid == 0 {
+        return rpc_error(id_raw, -32602, "invalid params: id must be positive")
+    }
+    let (lines, acked_ids) = load_lines("", mid) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    let found: Option<Stored> = if lines.len() > 0 {
+        .Some(stored_of(lines[0].clone(), acked_ids))
+    } else {
+        .None
+    }
+    let msg = found ?? return tool_result(id_raw, "{\"error\":\"message not found\",\"id\":${std.text.show(mid)},\"acked\":false}", true)
+    if msg.acked {
+        return tool_result(id_raw, "{\"id\":${std.text.show(mid)},\"acked\":true,\"already\":true}", false)
+    }
+    let rec = "{\"ack\":"
+    rec.push(std.text.show(mid))
+    rec.push("}")
+    if !append_line(rec) {
+        return rpc_error(id_raw, -32603, "internal error: storage write failed")
+    }
+    let data = "{\"id\":${std.text.show(mid)},\"acked\":true}"
+    let frame = http.SseFrame { event: "ack", id: std.text.show(mid), data: data.clone() }
+    let _ = http.SseHub.publish("mailbox", frame)
+    let inbox_topic = "inbox:"
+    inbox_topic.push(msg.recipient)
+    let _ = http.SseHub.publish(inbox_topic, frame)
+    tool_result(id_raw, data, false)
+}
+
+fn tool_call(id_raw: str, cur: std.json.Cursor) -> str
+    needs { std.sys.Fs, std.sys.Env, http.SseHub }
+{
+    let params = field_cursor(cur, "params") ?? return rpc_error(id_raw, -32602, "invalid params: params required")
+    let pk = try { params.kind()? } catch { _ => return rpc_error(id_raw, -32602, "invalid params: params must be an object") }
+    if !(pk is .Object) {
+        return rpc_error(id_raw, -32602, "invalid params: params must be an object")
+    }
+    let name = req_str(params, "name") ?? return rpc_error(id_raw, -32602, "invalid params: name (tool) required")
+    let args = field_cursor(params, "arguments") ?? return rpc_error(id_raw, -32602, "invalid params: arguments required")
+    let ak = try { args.kind()? } catch { _ => return rpc_error(id_raw, -32602, "invalid params: arguments must be an object") }
+    if !(ak is .Object) {
+        return rpc_error(id_raw, -32602, "invalid params: arguments must be an object")
+    }
+    match name {
+        "post_message" => tool_post(id_raw, args)
+        "read_inbox" => tool_read(id_raw, args, false)
+        "list" => tool_read(id_raw, args, true)
+        "ack_message" => tool_ack(id_raw, args)
+        _ => rpc_error(id_raw, -32602, "invalid params: unknown tool")
     }
 }
 
-layer App.Mb: http.App needs { std.sys.Fs, std.sys.Env } {
+// One request object -> response string, or .None for a notification.
+// Structural problems (-32600) always get a response, even without id
+// (JSON-RPC 2.0 batch example); valid notifications never do.
+fn process_one(cur: std.json.Cursor) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, http.SseHub }
+{
+    let k = try { cur.kind()? } catch { _ => return .Some(rpc_error("null", -32600, "invalid request")) }
+    if !(k is .Object) {
+        return .Some(rpc_error("null", -32600, "invalid request: not an object"))
+    }
+    // id: string/number/null preserved exactly; other types are invalid.
+    let has_id = false
+    let id_raw = "null"
+    if field_cursor(cur, "id") is .Some(idc) {
+        has_id = true
+        let ik = try { idc.kind()? } catch { _ => return .Some(rpc_error("null", -32600, "invalid request: bad id")) }
+        if ik is .Bool || ik is .Array || ik is .Object {
+            return .Some(rpc_error("null", -32600, "invalid request: id must be string, number or null"))
+        }
+        id_raw = try { std.text.from_utf8_slice(idc.raw()?)? } catch { _ => "null" }
+    }
+    let version = req_str(cur, "jsonrpc") ?? return .Some(rpc_error(id_raw, -32600, "invalid request: jsonrpc must be \"2.0\""))
+    if version != "2.0" {
+        return .Some(rpc_error(id_raw, -32600, "invalid request: jsonrpc must be \"2.0\""))
+    }
+    let method = req_str(cur, "method") ?? return .Some(rpc_error(id_raw, -32600, "invalid request: method (string) required"))
+    if method.len() == 0 {
+        return .Some(rpc_error(id_raw, -32600, "invalid request: method must be non-empty"))
+    }
+    // params, when present, must be an object (named params only).
+    if field_cursor(cur, "params") is .Some(p) {
+        let pk = try { p.kind()? } catch { _ => return .Some(rpc_error(id_raw, -32602, "invalid params")) }
+        if !(pk is .Object) {
+            if has_id {
+                return .Some(rpc_error(id_raw, -32602, "invalid params: params must be an object"))
+            }
+            return .None
+        }
+    }
+    // Only id absence makes a notification. An id-bearing
+    // notifications/* request is a regular request: unknown method
+    // gets -32601 with its id, never a silent 202.
+    let is_notification = !has_id
+    let response: str = match method {
+        "initialize" => rpc_result(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mailbox-blood\",\"version\":\"0.2.0\"}}")
+        "ping" => rpc_result(id_raw, "{}")
+        "tools/list" => rpc_result(id_raw, tools_list_json())
+        "tools/call" => tool_call(id_raw, cur)
+        _ => rpc_error(id_raw, -32601, "method not found")
+    }
+    if is_notification {
+        .None
+    } else {
+        .Some(response)
+    }
+}
+
+// Whole /mcp body -> response body, or .None for 202 (notification(s) only).
+fn process_body(body: [u8]) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, http.SseHub }
+{
+    // Trim JSON whitespace; the first value must cover the whole body.
+    let start: u64 = 0
+    let end: u64 = body.len
+    while start < end && (body[start] == 32 || body[start] == 9 || body[start] == 10 || body[start] == 13) {
+        start += 1
+    }
+    while end > start && (body[end - 1] == 32 || body[end - 1] == 9 || body[end - 1] == 10 || body[end - 1] == 13) {
+        end -= 1
+    }
+    if start >= end {
+        return .Some(rpc_error("null", -32700, "parse error: empty body"))
+    }
+    let cur = std.json.Cursor.new(body[start..end])
+    let raw = try { cur.raw()? } catch { _ => return .Some(rpc_error("null", -32700, "parse error")) }
+    if raw.len != end - start {
+        return .Some(rpc_error("null", -32700, "parse error: trailing data"))
+    }
+    let k = try { cur.kind()? } catch { _ => return .Some(rpc_error("null", -32700, "parse error")) }
+    if k is .Array {
+        let responses: Vec<str> = []
+        let iter = cur
+        let count: u64 = 0
+        while true {
+            let elem = try { iter.next_elem()? } catch { _ => return .Some(rpc_error("null", -32700, "parse error")) }
+            if elem is .Some(e) {
+                count += 1
+                if process_one(e) is .Some(r) {
+                    responses.push(r)
+                }
+            } else {
+                break
+            }
+        }
+        if count == 0 {
+            return .Some(rpc_error("null", -32600, "invalid request: empty batch"))
+        }
+        if responses.len() == 0 {
+            return .None
+        }
+        let out = "["
+        let first = true
+        for r in responses {
+            if first {
+                first = false
+            } else {
+                out.push(",")
+            }
+            out.push(r)
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    process_one(cur)
+}
+
+// ---------- HTTP layer (Exchange + SseHub live SSE) ----------
+
+fn json_response(status: u16, move body: str) -> http.Response {
+    let resp = http.Response.text(status, move body)
+    resp.content_type = "application/json"
+    resp
+}
+
+fn heartbeat_ms() -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("MAILBOX_BLOOD_HEARTBEAT_MS") ?? ""
+    let n = try { std.text.parse_u64(raw)? } catch { _ => 0 }
+    if n > 0 { n } else { 15000 }
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_i64()
+    } else if b >= 97 && b <= 102 {
+        (b - 87).to_i64()
+    } else if b >= 65 && b <= 70 {
+        (b - 55).to_i64()
+    } else {
+        -1
+    }
+}
+
+// Percent-decode a query value (+ means space). .None = invalid encoding.
+fn url_decode(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 37 {
+            if i + 2 >= bytes.len() {
+                return .None
+            }
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            if hi < 0 || lo < 0 {
+                return .None
+            }
+            out.push((hi * 16 + lo).to_u8())
+            i += 3
+        } else if b == 43 {
+            out.push(32)
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    try { .Some(std.text.from_utf8_slice(out)?) } catch { _ => .None }
+}
+
+// (present, valid, value): absent filter = global stream; present but
+// bare/empty/undecodable/duplicate = invalid (400), never silently
+// global. Keys are percent-decoded before matching, so an encoded key
+// (recip%69ent=...) is still recognised as the recipient filter.
+fn query_recipient(req: http.Request) -> (bool, bool, str) {
+    let q = try { std.text.from_utf8_slice(req.query())? } catch { _ => return (true, false, "") }
+    let seen: u64 = 0
+    let value = ""
+    for part in q.split("&") {
+        if part.len() == 0 {
+            continue
+        }
+        let eq: i64 = -1
+        let i: u64 = 0
+        while i < part.len() {
+            if part.byte(i) == 61 {
+                eq = i.to_i64()
+                break
+            }
+            i += 1
+        }
+        let key_raw = if eq >= 0 { part[0..eq.to_u64()].clone() } else { part.clone() }
+        let key = match url_decode(key_raw) {
+            .Some(k) => k,
+            .None => return (true, false, ""),
+        }
+        if key != "recipient" {
+            continue
+        }
+        seen += 1
+        if seen > 1 || eq < 0 {
+            return (true, false, "")
+        }
+        let raw = part[(eq + 1).to_u64()..part.len()].clone()
+        if raw.len() == 0 {
+            return (true, false, "")
+        }
+        match url_decode(raw) {
+            .Some(v) => value = v,
+            .None => return (true, false, ""),
+        }
+        if value.len() == 0 {
+            return (true, false, "")
+        }
+    }
+    if seen == 0 {
+        (false, true, "")
+    } else {
+        (true, true, value)
+    }
+}
+
+layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", 0)?
         b.add(.Post, "/mcp", 1)?
-        b.add(.Get, "/events", 2)?
+        b.add_stream(.Get, "/events", 2)?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) {
+            return http.Outcome.Reply(answer)
+        }
         match req.route_id {
-            0 => {
-                let resp = http.Response.text(200, "{\"status\":\"ok\",\"service\":\"mailbox-blood\"}")
-                resp.content_type = "application/json"
-                resp
-            }
+            0 => http.Outcome.Reply(json_response(200, "{\"status\":\"ok\",\"service\":\"mailbox-blood\"}"))
             1 => {
                 if (req.bearer() ?? "") != token() {
-                    return http.Response.text(401, "{\"error\":\"unauthorized\"}")
+                    return http.Outcome.Reply(json_response(401, "{\"error\":\"unauthorized\"}"))
                 }
-                handle_mcp(req)
+                match process_body(req.body_bytes()) {
+                    .Some(out) => http.Outcome.Reply(json_response(200, out))
+                    .None => http.Outcome.Reply(http.Response.text(202, ""))
+                }
             }
             2 => {
                 if (req.bearer() ?? "") != token() {
-                    return http.Response.text(401, "{\"error\":\"unauthorized\"}")
+                    return http.Outcome.Reply(json_response(401, "{\"error\":\"unauthorized\"}"))
                 }
-                let all = lines_of(read_all())
-                let s = "event: message\ndata: "
-                if all.len() > 0 {
-                    s.push(all[all.len() - 1].clone())
+                let (present, valid, recipient) = query_recipient(req)
+                if present && !valid {
+                    return http.Outcome.Reply(json_response(400, "{\"error\":\"invalid recipient filter\"}"))
+                }
+                let topic = if present {
+                    let t = "inbox:"
+                    t.push(recipient)
+                    t
                 } else {
-                    s.push("{\"type\":\"empty\"}")
+                    "mailbox"
                 }
-                s.push("\n\n")
-                let resp = http.Response.text(200, s)
-                resp.content_type = "text/event-stream"
-                resp
+                if !http.SseHub.subscribe(meta.conn_id, topic) {
+                    return http.Outcome.Reply(json_response(503, "{\"error\":\"sse hub unavailable\"}"))
+                }
+                http.Outcome.Sse {
+                    head: http.ResponseHead.sse(),
+                    config: http.SseConfig { heartbeat_ms: heartbeat_ms() },
+                }
             }
-            _ => http.Response.text(404, "not found\n")
+            _ => http.Outcome.Reply(http.Response.text(404, "not found\n"))
         }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
     }
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, std.tasks.PoolTasks, App.Mb } {
-        std.sys.Stdio.eprintln("mailbox-blood on 18110")
-        http.serve(18110)?
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.Ticker.None,
+        Exchange.Mb,
+    } {
+        // Fail fast: an explicitly empty token would compare equal to a
+        // missing bearer ("") and silently disable auth on /mcp + /events.
+        if token() == "" {
+            std.sys.Stdio.eprintln("mailbox-blood: MAILBOX_BLOOD_TOKEN is empty; refusing to start (auth would be disabled)")
+            std.sys.Process.exit(2)
+        }
+        let p = port()
+        std.sys.Stdio.eprintln("mailbox-blood on ${std.text.show(p)}")
+        http.serve_exchange(p)?
     }
 }
