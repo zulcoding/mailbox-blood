@@ -626,9 +626,103 @@ fn request_id_raw(body: [u8]) -> str {
     try { std.text.from_utf8_slice(idc.raw()?)? } catch { _ => "null" }
 }
 
+// Session-store failure response for a POST body, preserving the
+// supported response shape without executing anything: a batch
+// gets a response array with one -32603 per identifiable element
+// (its exact id; "null" for a structurally invalid element),
+// notifications inside a batch get no entry, and an
+// all-notification body (single or batch) yields .None, which the
+// gate answers 202 with no body -- there is no identifiable
+// request to correlate an error to, and the notification is NOT
+// executed against an unvalidated session. A single identifiable
+// request keeps its exact id, as request_id_raw does for issuance.
+fn store_error_one(cur: std.json.Cursor) -> Option<str> {
+    let k = try { cur.kind()? } catch { _ => return .Some(rpc_error("null", -32603, "session store unavailable")) }
+    if !(k is .Object) {
+        return .Some(rpc_error("null", -32603, "session store unavailable"))
+    }
+    if field_cursor(cur, "id") is .Some(idc) {
+        let ik = try { idc.kind()? } catch { _ => return .Some(rpc_error("null", -32603, "session store unavailable")) }
+        if ik is .Bool || ik is .Array || ik is .Object {
+            return .Some(rpc_error("null", -32603, "session store unavailable"))
+        }
+        let id_raw = try { std.text.from_utf8_slice(idc.raw()?)? } catch { _ => "null" }
+        return .Some(rpc_error(id_raw, -32603, "session store unavailable"))
+    }
+    // No id: a valid notification (same structural test as
+    // process_one) gets no entry; a structurally invalid
+    // id-less request still gets an id-null entry.
+    let version = req_str(cur, "jsonrpc") ?? return .Some(rpc_error("null", -32603, "session store unavailable"))
+    if version != "2.0" {
+        return .Some(rpc_error("null", -32603, "session store unavailable"))
+    }
+    let method = req_str(cur, "method") ?? return .Some(rpc_error("null", -32603, "session store unavailable"))
+    if method.len() == 0 {
+        return .Some(rpc_error("null", -32603, "session store unavailable"))
+    }
+    .None
+}
+
+fn store_error_body(body: [u8]) -> Option<str> {
+    let start: u64 = 0
+    let end: u64 = body.len
+    while start < end && (body[start] == 32 || body[start] == 9 || body[start] == 10 || body[start] == 13) {
+        start += 1
+    }
+    while end > start && (body[end - 1] == 32 || body[end - 1] == 9 || body[end - 1] == 10 || body[end - 1] == 13) {
+        end -= 1
+    }
+    if start >= end {
+        return .Some(rpc_error("null", -32603, "session store unavailable"))
+    }
+    let cur = std.json.Cursor.new(body[start..end])
+    let raw = try { cur.raw()? } catch { _ => return .Some(rpc_error("null", -32603, "session store unavailable")) }
+    if raw.len != end - start {
+        return .Some(rpc_error("null", -32603, "session store unavailable"))
+    }
+    let k = try { cur.kind()? } catch { _ => return .Some(rpc_error("null", -32603, "session store unavailable")) }
+    if k is .Array {
+        let responses: Vec<str> = []
+        let iter = cur
+        let count: u64 = 0
+        while true {
+            let elem = try { iter.next_elem()? } catch { _ => return .Some(rpc_error("null", -32603, "session store unavailable")) }
+            if elem is .Some(e) {
+                count += 1
+                if store_error_one(e) is .Some(r) {
+                    responses.push(r)
+                }
+            } else {
+                break
+            }
+        }
+        if count == 0 {
+            return .Some(rpc_error("null", -32603, "session store unavailable"))
+        }
+        if responses.len() == 0 {
+            return .None
+        }
+        let out = "["
+        let first = true
+        for r in responses {
+            if first {
+                first = false
+            } else {
+                out.push(",")
+            }
+            out.push(r)
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    store_error_one(cur)
+}
+
 // ---------- sessions (file-backed, like storage) ----------
 // Append-only records next to the data file: "+<id> <version>" on
-// initialize, "-<id>" on DELETE termination; last record wins. The
+// initialize, "-<id>" on DELETE termination. The whole history is
+// lifecycle-validated on every lookup (see session_lookup): ids
+// are issued once and terminated at most once, never reused. The
 // handler is serialized, so no locking is needed today. Sessions
 // survive restart (a client may keep using its id); the file grows
 // unboundedly in this spike (no expiry/pruning yet, see COMPAT.md).
@@ -660,20 +754,42 @@ fn valid_session_id(id: str) -> bool {
     true
 }
 
-// Tri-state lookup: (0, "") = unknown or terminated (no matching
-// live record in a readable store), (1, version) = live session,
-// (2, "") = the store itself is unavailable/corrupt (exists/read
-// failure, or a record line that is not "+<id> <version>"/"-<id>"
-// with <id> in the exact generated format).
-// Callers must not collapse (2) into (0): reporting a storage
-// failure as 404 tells the client to discard a possibly-live
-// session and re-initialize futilely; it is a 500/-32603 instead.
+fn id_list_contains(ids: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Lookup over the WHOLE persisted history: (0, "") = id never
+// issued, (1, version) = live session, (2, "") = the store
+// itself is unavailable/corrupt, (3, "") = issued and terminated.
+// Corruption (2) covers exists/read failure, a record line that
+// is not "+<id> <version>"/"-<id>" with <id> in the exact
+// generated format, AND lifecycle-inconsistent histories a
+// restored/tampered file could contain: duplicate creation (any
+// version, conflicting or not), creation after termination,
+// termination with no prior creation, duplicate termination.
+// Last-record-wins would resurrect terminated sessions or accept
+// conflicting versions from such a history, so it fails closed
+// before any lookup result or append. Callers must not collapse
+// (2) into (0)/(3): reporting a storage failure as 404 tells the
+// client to discard a possibly-live session and re-initialize
+// futilely; it is a 500/-32603 instead. (3) exists so issuance
+// never reuses a terminated id (which would itself append an
+// inconsistent creation-after-termination record).
 fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
     let present = try { std.sys.Fs.exists(sessions_path())? } catch { _ => return (2, "") }
     if !present {
         return (0, "")
     }
     let text = try { std.sys.Fs.read_text(sessions_path())? } catch { _ => return (2, "") }
+    let created: Vec<str> = []
+    let terminated: Vec<str> = []
     let found = ""
     let live = false
     for raw_line in text.lines() {
@@ -688,6 +804,12 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
             {
                 return (2, "")
             }
+            if id_list_contains(created.clone(), parts[0].clone())
+                || id_list_contains(terminated.clone(), parts[0].clone())
+            {
+                return (2, "")
+            }
+            created.push(parts[0].clone())
             if parts[0] == id {
                 found = parts[1].clone()
                 live = true
@@ -697,6 +819,12 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
             if !valid_session_id(dead.clone()) {
                 return (2, "")
             }
+            if !id_list_contains(created.clone(), dead.clone())
+                || id_list_contains(terminated.clone(), dead.clone())
+            {
+                return (2, "")
+            }
+            terminated.push(dead.clone())
             if dead == id {
                 found = ""
                 live = false
@@ -705,7 +833,13 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
             return (2, "")
         }
     }
-    if live { (1, found) } else { (0, "") }
+    if live {
+        (1, found)
+    } else if id_list_contains(terminated, id) {
+        (3, "")
+    } else {
+        (0, "")
+    }
 }
 
 fn session_append(record: str) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -747,7 +881,9 @@ fn session_create(version: str) -> Option<str>
         attempts += 1
         let id = new_session_id() ?? return .None
         let (state, _) = session_lookup(id.clone())
-        if state == 1 {
+        if state == 1 || state == 3 {
+            // Live or terminated: ids are never reused, or the
+            // append would corrupt the lifecycle history.
             continue
         }
         if state == 2 {
@@ -1290,6 +1426,26 @@ fn require_session() -> bool needs { std.sys.Env } {
     v == "1" || v == "true"
 }
 
+// POST Accept/Content-Type refusal, shared by the normal gate
+// path and the store-failure all-notification 202 path (which
+// must not bypass these checks just because it short-circuits).
+fn post_accept_ct_refusal(req: http.Request, cors: str)
+    -> Option<http.Response>
+{
+    if !accept_allows(header_values(req, "Accept"), "application/json") {
+        return .Some(json_response_h(406, "{\"error\":\"Accept must allow application/json\"}", cors.clone()))
+    }
+    let ct_h = header_values(req, "Content-Type")
+    if ct_h.present {
+        let ct = single_header(ct_h) ?? return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors.clone()))
+        let media = lower_ascii(ct.split(";")[0].trim().clone())
+        if media != "application/json" {
+            return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors))
+        }
+    }
+    .None
+}
+
 // Shared /mcp gate. .Some(response) = refuse with it; .None = proceed.
 // kind: 0 = POST, 1 = GET, 2 = DELETE. Only GET carries the SSE
 // Accept requirement; DELETE terminates a session and must not
@@ -1301,8 +1457,11 @@ fn require_session() -> bool needs { std.sys.Env } {
 // the old session alone, unless its MCP-Protocol-Version header
 // mismatches that session's negotiated version (400, no issuance,
 // initialize included); session-store I/O failure or corruption
-// is 500/-32603 preserving the POST request id (id_raw; "null"
-// for GET/DELETE, which carry no JSON-RPC id), never 404; missing
+// (including lifecycle-inconsistent histories) is 500/-32603
+// preserving each identifiable POST request id -- a batch gets a
+// per-element error array, an all-notification POST gets 202 with
+// no body and is not executed, GET/DELETE get id "null" -- never
+// 404; missing
 // 400 only in strict mode -- the
 // default keeps legacy stateless CLI/daemon clients working, see
 // COMPAT.md), negotiated-version mismatch 400, Accept 406 (POST
@@ -1311,7 +1470,7 @@ fn require_session() -> bool needs { std.sys.Env } {
 // Content-Type) duplicated or non-UTF-8 fail closed; repeated
 // Accept fields combine. An absent MCP-Protocol-Version header is
 // assumed 2025-03-26 per spec and allowed.
-fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64, id_raw: str)
+fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64)
     -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Env }
 {
@@ -1350,9 +1509,23 @@ fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64, id_raw: str)
     if session is .Some(sid) {
         let (state, negotiated) = session_lookup(sid)
         if state == 2 {
-            return .Some(json_response_h(500, rpc_error(id_raw, -32603, "session store unavailable"), cors))
+            if kind == 0 {
+                if store_error_body(req.body_bytes()) is .Some(err_body) {
+                    return .Some(json_response_h(500, err_body, cors))
+                }
+                // All-notification POST: 202, no body, NOT
+                // executed (session unvalidated) -- but Accept /
+                // Content-Type still apply first.
+                if post_accept_ct_refusal(req, cors.clone()) is .Some(refusal) {
+                    return .Some(refusal)
+                }
+                let resp = http.Response.text(202, "")
+                resp.headers.push(cors)
+                return .Some(resp)
+            }
+            return .Some(json_response_h(500, rpc_error("null", -32603, "session store unavailable"), cors))
         }
-        if state == 0 {
+        if state == 0 || state == 3 {
             // Unknown/terminated id: 404 for every method,
             // initialize included (MCP 2025-06-18 session
             // management). The client starts over by sending a
@@ -1372,16 +1545,8 @@ fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64, id_raw: str)
         return .Some(json_response_h(400, "{\"error\":\"Mcp-Session-Id header required\"}", cors))
     }
     if kind == 0 {
-        if !accept_allows(header_values(req, "Accept"), "application/json") {
-            return .Some(json_response_h(406, "{\"error\":\"Accept must allow application/json\"}", cors))
-        }
-        let ct_h = header_values(req, "Content-Type")
-        if ct_h.present {
-            let ct = single_header(ct_h) ?? return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors))
-            let media = lower_ascii(ct.split(";")[0].trim().clone())
-            if media != "application/json" {
-                return .Some(json_response_h(415, "{\"error\":\"Content-Type must be application/json\"}", cors))
-            }
+        if post_accept_ct_refusal(req, cors) is .Some(refusal) {
+            return .Some(refusal)
         }
     } else if kind == 1 {
         // GET /mcp: the client must accept SSE; we then answer 405
@@ -1512,7 +1677,7 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
             1 => {
                 let is_init = body_is_initialize(req.body_bytes())
                 let id_raw = request_id_raw(req.body_bytes())
-                if mcp_gate(req, is_init, 0, id_raw.clone()) is .Some(refusal) {
+                if mcp_gate(req, is_init, 0) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let cors = cors_headers(single_header(header_values(req, "Origin")))
@@ -1568,7 +1733,7 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
                 // GET /mcp: no server-initiated MCP SSE stream here
                 // (live mailbox events are on the non-MCP /events);
                 // 405 is the spec-sanctioned answer.
-                if mcp_gate(req, false, 1, "null") is .Some(refusal) {
+                if mcp_gate(req, false, 1) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let h = cors_headers(single_header(header_values(req, "Origin")))
@@ -1577,7 +1742,7 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
             }
             4 => {
                 // DELETE /mcp: explicit session termination.
-                if mcp_gate(req, false, 2, "null") is .Some(refusal) {
+                if mcp_gate(req, false, 2) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let cors = cors_headers(single_header(header_values(req, "Origin")))

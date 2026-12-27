@@ -41,8 +41,13 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   session issued. A session-store I/O failure or corrupt
   record (including a truncated/malformed persisted id in a
   creation record or tombstone, which must never resurrect a
-  terminated session or fake an unknown one) is **500** with
-  JSON-RPC `-32603` preserving the request id, never 404 — the client
+  terminated session or fake an unknown one, and
+  lifecycle-inconsistent histories — duplicate creation,
+  creation after termination, termination without creation,
+  duplicate termination — validated over the whole append-only
+  history before any lookup or append, with ids never reused)
+  is **500** with JSON-RPC `-32603` preserving each identifiable
+  request id, never 404 — the client
   must not discard a possibly-live session for a storage outage,
   and the same id works again once the store is restored
   (probe `[store]` + regression section 13).
@@ -122,7 +127,12 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   metadata, no per-principal tokens.
 - **Batches**: still accepted (2025-03-26/legacy affordance;
   2025-06-18 bodies are a single message). A batch never issues a
-  session, even if it contains `initialize`.
+  session, even if it contains `initialize`. On session-store
+  failure a batch keeps its shape: a response array with one
+  `-32603` per identifiable element (exact per-request ids),
+  notification elements get no entry, and nothing executes; an
+  all-notification POST (single or batch) is **202** with no
+  body and is not executed against the unvalidated session.
 
 ## Per client type
 
@@ -182,12 +192,13 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **295 checks** at this head (120 default + 120
-strict + 4 harness self-tests + 5 occupied-port identity + 8
-restart persistence + 14 session-store failure/corruption + 23
+Binary mode is **306 checks** at this head (120 default + 120
+strict + 7 harness self-tests + 6 occupied-port identity + 8
+restart persistence + 21 session-store
+failure/corruption/inconsistent-history/batch + 23
 URL-mode validation/token/replacement + 1 assertion floor; the
 probe prints its own exact count,
-`RESULT ALL PASS (295 checks)`, and literal floor constants
+`RESULT ALL PASS (306 checks)`, and literal floor constants
 (`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
 the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any
@@ -204,9 +215,22 @@ child knows it — the URL-mode fixture included, no shared
 constant): a replacement that acquires the port after the
 ownership proof answers 401 and records nothing, exercised
 end-to-end in URL mode against a replacement on the same port
-with neither store changing. Spawned instances register for
+with neither store changing — proven by a structured
+`--expect-unauthorized` verdict (observed 401, no session
+issued), so an unrelated CLI failure before any connection
+cannot pass, and the original fixtures are removed in a finally
+covering replacement construction/startup interruption.
+Spawned instances register for
 cleanup before starting, so KeyboardInterrupt during startup
-kills the child and removes its fixtures. Inherited
+kills the child and removes its fixtures; SIGINT is blocked
+across spawn until the child handle is stored, so an interrupt
+delivered before `Popen` returns cannot orphan it either.
+Initialize assertions are exact (correlation id, negotiated
+version in body and singleton header, singleton fresh session
+id, no issuance on rejection), the session-bound post is
+verified field-by-field and confirmed in the intended inbox,
+and raw fixtures send the canonical `Host: 127.0.0.1:<port>`
+authority like ordinary requests. Inherited
 `MAILBOX_BLOOD_REQUIRE_SESSION` / `MAILBOX_BLOOD_ALLOWED_ORIGINS`
 are cleared with the mode set explicitly per child. URL mode
 accepts only the canonical `http://127.0.0.1:PORT[/mcp]` form,

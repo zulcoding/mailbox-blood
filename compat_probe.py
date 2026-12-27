@@ -24,6 +24,12 @@ Usage:
                                            session-store failure +
                                            URL-mode validation/token/
                                            replacement + assertion floor)
+  compat_probe.py --expect-unauthorized http://127.0.0.1:PORT token
+                                           one initialize; prints a
+                                           structured JSON verdict and
+                                           exits 0 only on an observed
+                                           401 with no session issued
+                                           (replacement-contact proof)
   compat_probe.py http://127.0.0.1:PORT [token]
                                            probe an already-running
                                            DUMMY instance (strict-mode
@@ -47,6 +53,7 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -64,7 +71,7 @@ CHECKS = [0]
 # run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
 # exact RESULT line). Update deliberately when adding checks.
 EXPECTED_PROBE_CHECKS = 120
-EXPECTED_TOTAL_CHECKS = 295
+EXPECTED_TOTAL_CHECKS = 306
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -142,6 +149,80 @@ def valid_sid(sid):
     return isinstance(sid, str) and _SID_RE.fullmatch(sid) is not None
 
 
+def negotiated_version(requested):
+    return requested if requested in (
+        "2025-06-18", "2025-03-26", "2024-11-05") else "2025-06-18"
+
+
+def initialize_reply_ok(status, headers, resp, rid, negotiated,
+                        before=None):
+    """Exact successful-initialize assertion: status, JSON-RPC
+    correlation id, negotiated version in BOTH body and singleton
+    protocol header, singleton well-formed session id, fresh
+    against `before` when given. A wrong id/version/header must
+    fail here, not slip past a subject-only check."""
+    if status != 200 or not isinstance(resp, dict):
+        return False
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return False
+    sid = headers.get("mcp-session-id", "")
+    return (resp.get("jsonrpc") == "2.0" and resp.get("id") == rid
+            and "error" not in resp
+            and result.get("protocolVersion") == negotiated
+            and headers.count("mcp-protocol-version") == 1
+            and headers.get("mcp-protocol-version") == negotiated
+            and headers.count("mcp-session-id") == 1
+            and valid_sid(sid)
+            and (before is None or sid not in before))
+
+
+def no_issuance_ok(headers):
+    """Rejected initialize: no session id, no protocol header."""
+    return (headers.count("mcp-session-id") == 0
+            and headers.count("mcp-protocol-version") == 0)
+
+
+def replacement_rejection_ok(returncode, stdout):
+    """Structured replacement-contact proof: only exit 0 plus the
+    exact JSON verdict of an observed 401/no-issuance counts. An
+    unrelated nonzero exit, interpreter error, missing output, or
+    a contacted-but-accepted (non-401) reply all fail."""
+    if returncode != 0:
+        return False
+    try:
+        verdict = json.loads(stdout.strip())
+    except (ValueError, AttributeError):
+        return False
+    return verdict == {"expect_unauthorized": True, "status": 401,
+                       "session_issued": False}
+
+
+def _popen_sigint_safe(args, env, on_spawn):
+    """Popen with SIGINT blocked until on_spawn(proc) has stored
+    the handle, so an interrupt delivered after the child launches
+    but before Popen returns cannot orphan it: the pending SIGINT
+    is delivered only after assignment, and the caller's
+    BaseException path then kills/waits the known child. The child
+    itself execs through a tiny wrapper that unblocks SIGINT
+    before exec, so it does not inherit the blocked mask."""
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import os,signal,sys;"
+             "signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGINT});"
+             "os.execvp(sys.argv[1],sys.argv[1:])", *args],
+            env=env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        on_spawn(proc)
+    except BaseException:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        raise
+    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    return proc
+
+
 class Client:
     """One simulated MCP client endpoint (headers set per call)."""
 
@@ -208,7 +289,8 @@ class Client:
         non-UTF-8 fields (inexpressible via a dict) can be sent."""
         payload = body or b""
         lines = [f"{method} {path} HTTP/1.1".encode(),
-                 b"Host: 127.0.0.1", b"Connection: close"]
+                 f"Host: 127.0.0.1:{self.port}".encode(),
+                 b"Connection: close"]
         lines += header_lines
         lines.append(f"Content-Length: {len(payload)}".encode())
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
@@ -258,11 +340,11 @@ def probe(cli, strict=False):
         before = set(cli.issued)
         status, hh, resp = cli.initialize(version, headers=headers)
         new_sid = hh.get("mcp-session-id", "")
-        check(f"[{tag}] {label} issues fresh well-formed session id",
-              status == 200 and valid_sid(new_sid)
-              and new_sid not in before
-              and hh.count("mcp-session-id") == 1,
-              f"{status} {new_sid}")
+        check(f"[{tag}] {label} issues fresh well-formed session id "
+              "+ exact initialize reply (id, negotiated body/header)",
+              initialize_reply_ok(status, hh, resp, 1,
+                                  negotiated_version(version), before),
+              f"{status} {new_sid} {json.dumps(resp)[:140]}")
         return status, hh, resp, new_sid
 
     def fresh_sid(label="DELETE fixture initialize"):
@@ -321,13 +403,20 @@ def probe(cli, strict=False):
           and valid_sid(h3.get("mcp-session-id", "")),
           f"{status} {json.dumps(resp)[:140]}")
 
-    status, h4, resp = cli.rpc("initialize", {"capabilities": {}})
+    status, h4, resp = cli.rpc("initialize", {"capabilities": {}},
+                               rid="init-no-version")
     check(f"[{tag}] initialize without protocolVersion -32602, no session",
           resp.get("error", {}).get("code") == -32602
-          and "mcp-session-id" not in h4, json.dumps(resp)[:140])
-    status, _, resp = cli.rpc("initialize", {"protocolVersion": 20250618})
-    check(f"[{tag}] initialize protocolVersion non-string -32602",
-          resp.get("error", {}).get("code") == -32602, json.dumps(resp)[:140])
+          and resp.get("id") == "init-no-version"
+          and resp.get("jsonrpc") == "2.0" and no_issuance_ok(h4),
+          json.dumps(resp)[:140])
+    status, h4, resp = cli.rpc("initialize", {"protocolVersion": 20250618},
+                               rid=77)
+    check(f"[{tag}] initialize protocolVersion non-string -32602, "
+          "no session issued",
+          resp.get("error", {}).get("code") == -32602
+          and resp.get("id") == 77 and resp.get("jsonrpc") == "2.0"
+          and no_issuance_ok(h4), json.dumps(resp)[:140])
 
     # --- session lifecycle ---
     status, _, resp = cli.rpc("notifications/initialized", omit_id=True,
@@ -345,8 +434,27 @@ def probe(cli, strict=False):
                       "subject": f"compat-{tag}", "body": "b"}},
         headers=session_headers(sid))
     posted = json.loads(resp["result"]["content"][0]["text"])
-    check(f"[{tag}] tools/call post with session",
-          status == 200 and posted["subject"] == f"compat-{tag}",
+    status_r, _, resp_r = cli.rpc("tools/call", {
+        "name": "read_inbox",
+        "arguments": {"recipient": "bob", "limit": 50}},
+        headers=session_headers(sid))
+    inbox = json.loads(resp_r["result"]["content"][0]["text"])
+    in_bob = [m for m in inbox["messages"]
+              if m.get("id") == posted.get("id")]
+    check(f"[{tag}] tools/call post with session: exact sender/"
+          "recipient/subject/body/id, confirmed in bob inbox",
+          status == 200 and resp.get("id") == 1
+          and resp.get("jsonrpc") == "2.0"
+          and set(posted) == {"id", "sender", "recipient", "subject",
+                              "body", "acked"}
+          and isinstance(posted["id"], int)
+          and not isinstance(posted["id"], bool) and posted["id"] >= 1
+          and posted["sender"] == "probe"
+          and posted["recipient"] == "bob"
+          and posted["subject"] == f"compat-{tag}"
+          and posted["body"] == "b" and posted["acked"] is False
+          and status_r == 200 and len(in_bob) == 1
+          and in_bob[0] == posted,
           json.dumps(posted))
 
     status, _, _ = cli.rpc("tools/list",
@@ -363,7 +471,7 @@ def probe(cli, strict=False):
     status, h5, resp = cli.initialize(
         "2025-06-18", headers={"Mcp-Session-Id": "mb-" + "2" * 32})
     check(f"[{tag}] initialize with unknown session id 404, none issued",
-          status == 404 and "mcp-session-id" not in h5,
+          status == 404 and no_issuance_ok(h5),
           f"{status} {h5.get('mcp-session-id')}")
     status, h5, resp, live_reinit_sid = initialize_fresh(
         "initialize with live session id", "2025-06-18",
@@ -400,7 +508,7 @@ def probe(cli, strict=False):
         "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-03-26"})
     check(f"[{tag}] initialize live id + protocol mismatch 400, "
           "none issued",
-          status == 400 and "mcp-session-id" not in hm, str(status))
+          status == 400 and no_issuance_ok(hm), str(status))
     initialize_fresh("initialize live id + matching protocol header",
                      "2025-06-18", headers=session_headers(sid))
     status, _, resp = cli.rpc("tools/list",
@@ -737,7 +845,7 @@ def probe(cli, strict=False):
     status, h10, resp = cli.initialize(
         "2025-06-18", headers={"Mcp-Session-Id": sid})
     check(f"[{tag}] initialize with terminated session id 404, none issued",
-          status == 404 and "mcp-session-id" not in h10,
+          status == 404 and no_issuance_ok(h10),
           f"{status} {h10.get('mcp-session-id')}")
     status, h10, resp, reinit_sid = initialize_fresh(
         "re-initialize after termination (no session id)", "2025-06-18")
@@ -905,9 +1013,9 @@ class Spawned:
                     env.pop(key, None)
                 else:
                     env[key] = value
-            self.proc = subprocess.Popen([self.binary], env=env,
-                                         stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL)
+            _popen_sigint_safe(
+                [self.binary], env,
+                lambda proc: setattr(self, "proc", proc))
             try:
                 self._wait_identity()
                 return
@@ -967,10 +1075,12 @@ class Spawned:
         if not _owns_listener(self.proc, self.port):
             raise RuntimeError("listener ownership lost before initialize")
         before = set(self.issued_ids)
-        status, h, _ = cli.initialize("2025-06-18")
+        status, h, resp = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
-        if status != 200 or not valid_sid(sid):
-            raise RuntimeError(f"identity initialize {status} sid={sid!r}")
+        if not initialize_reply_ok(status, h, resp, 1, "2025-06-18"):
+            raise RuntimeError(
+                f"identity initialize {status} sid={sid!r} "
+                f"resp={json.dumps(resp)[:140]}")
         if sid in before:
             # Record, do not retry: retrying would mask a server
             # that re-issues an id; freshness checks assert this
@@ -1057,7 +1167,7 @@ def identity_probe(binary):
                 data_after = f.read()
             check("[identity] replacement without spawn token "
                   "cannot be written (401, files unchanged)",
-                  status == 401 and "mcp-session-id" not in hh
+                  status == 401 and no_issuance_ok(hh)
                   and after == before and data_after == data_before,
                   str(status))
         finally:
@@ -1119,6 +1229,33 @@ def identity_probe(binary):
               and captured["proc"].poll() is not None
               and not os.path.exists(captured["data"])
               and not os.path.exists(captured["data"] + ".sessions"))
+        # SIGINT delivered after the real child launches but
+        # before Popen returns: SIGINT is blocked across spawn
+        # until the handle is stored, so the pending interrupt
+        # still finds (and kills) the child instead of orphaning.
+        captured2 = {}
+        real_popen = subprocess.Popen
+
+        def interrupting_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            captured2["proc"] = proc
+            os.kill(os.getpid(), signal.SIGINT)
+            return proc
+
+        subprocess.Popen = interrupting_popen
+        try:
+            Spawned(binary, strict=False)
+            interrupted2 = False
+        except KeyboardInterrupt:
+            interrupted2 = True
+        finally:
+            subprocess.Popen = real_popen
+        check("[identity] SIGINT before Popen returns kills child, "
+              "unregisters (no orphan)",
+              interrupted2 and "proc" in captured2
+              and captured2["proc"].poll() is not None
+              and all(srv.proc is not captured2["proc"]
+                      for srv in _LIVE_SPAWNED))
     finally:
         occupier.stop()
 
@@ -1134,15 +1271,18 @@ def persistence_probe(binary):
         issued = srv.issued_ids
         cli = Client(srv.port, srv.token, issued=issued)
         before = set(issued)
-        _, h, _ = cli.initialize("2025-06-18")
+        status, h, resp = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
-        check("[restart] initial session id fresh vs startup id",
-              valid_sid(sid) and sid not in before, sid)
-        cli.rpc("tools/call", {
+        check("[restart] initial session id fresh vs startup id "
+              "+ exact initialize reply",
+              initialize_reply_ok(status, h, resp, 1, "2025-06-18",
+                                  before), sid)
+        _, _, resp = cli.rpc("tools/call", {
             "name": "post_message",
             "arguments": {"sender": "probe", "recipient": "bob",
                           "subject": "persist-restart", "body": "b"}},
             headers=session_headers(sid))
+        posted = json.loads(resp["result"]["content"][0]["text"])
         history_before = set(issued)
         srv.restart()
         cli = Client(srv.port, srv.token, issued=issued)
@@ -1160,9 +1300,15 @@ def persistence_probe(binary):
             "arguments": {"recipient": "bob", "limit": 10}},
             headers=session_headers(sid))
         inbox = json.loads(resp["result"]["content"][0]["text"])
-        check("[restart] message survives restart",
-              any(m["subject"] == "persist-restart"
-                  for m in inbox["messages"]), json.dumps(inbox)[:160])
+        check("[restart] message survives restart: exact record "
+              "in bob inbox",
+              posted.get("sender") == "probe"
+              and posted.get("recipient") == "bob"
+              and posted.get("subject") == "persist-restart"
+              and posted.get("body") == "b"
+              and [m for m in inbox["messages"]
+                   if m.get("id") == posted.get("id")] == [posted],
+              json.dumps(inbox)[:160])
         status, _, _ = cli.call("DELETE", headers={
             **session_headers(sid), "Accept": "application/json"})
         check("[restart] DELETE after restart 204", status == 204, str(status))
@@ -1175,14 +1321,15 @@ def persistence_probe(binary):
         status, h, _ = cli.initialize(
             "2025-06-18", headers={"Mcp-Session-Id": sid})
         check("[restart] initialize with terminated id 404 after restart",
-              status == 404 and "mcp-session-id" not in h, str(status))
+              status == 404 and no_issuance_ok(h), str(status))
         before = set(issued)
-        status, h, _ = cli.initialize("2025-06-18")
+        status, h, resp = cli.initialize("2025-06-18")
         new_sid = h.get("mcp-session-id", "")
         check("[restart] re-initialize without id fresh vs ALL ids "
-              "(startup + explicit + restarts)",
-              status == 200 and valid_sid(new_sid)
-              and new_sid not in before and not srv.issued_duplicates,
+              "(startup + explicit + restarts) + exact reply",
+              initialize_reply_ok(status, h, resp, 1, "2025-06-18",
+                                  before)
+              and not srv.issued_duplicates,
               f"{status} {new_sid} history={len(before)}")
     finally:
         srv.stop()
@@ -1227,15 +1374,48 @@ def store_failure_probe(binary):
                 rid="init-live")
             check("[store] initialize live id + broken store 500, "
                   "id preserved, none issued",
-                  status == 500 and "mcp-session-id" not in h
+                  status == 500 and no_issuance_ok(h)
                   and resp.get("id") == "init-live", str(status))
             status, h, resp = cli.initialize("2025-06-18", rid=42)
             check("[store] initialize without id + broken store "
                   "500/-32603, id preserved, none issued",
-                  status == 500 and "mcp-session-id" not in h
+                  status == 500 and no_issuance_ok(h)
                   and resp.get("error", {}).get("code") == -32603
                   and resp.get("id") == 42,
                   f"{status} {json.dumps(resp)[:120]}")
+            # Supported legacy batch: per-element -32603 with each
+            # identifiable id preserved, notification element gets
+            # no entry; nothing executes.
+            status, h, data = cli.call("POST", body=[
+                {"jsonrpc": "2.0", "id": "r5-1", "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 42, "method": "tools/list"},
+            ], headers=session_headers(sid))
+            batch = json.loads(data) if data else None
+            check("[store] batch broken store 500 array, per-request "
+                  "ids preserved, notification no entry",
+                  status == 500 and isinstance(batch, list)
+                  and [r.get("id") for r in batch] == ["r5-1", 42]
+                  and all(r.get("error", {}).get("code") == -32603
+                          and r.get("jsonrpc") == "2.0" for r in batch)
+                  and no_issuance_ok(h),
+                  f"{status} {data[:160]}")
+            # All-notification batch: 202, empty body, and the
+            # post notification must NOT execute against the
+            # unvalidated session (ghost inbox stays empty below).
+            status, h, data = cli.call("POST", body=[
+                {"jsonrpc": "2.0", "method": "tools/call",
+                 "params": {"name": "post_message",
+                            "arguments": {"sender": "probe",
+                                          "recipient": "store-ghost",
+                                          "subject": "ghost",
+                                          "body": "b"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            ], headers=session_headers(sid))
+            check("[store] all-notification batch broken store 202, "
+                  "empty body, no issuance",
+                  status == 202 and data == "" and no_issuance_ok(h),
+                  f"{status} {data[:80]!r}")
         finally:
             os.rmdir(sessions)
             with open(sessions, "wb") as f:
@@ -1243,6 +1423,24 @@ def store_failure_probe(binary):
         status, _, resp = cli.rpc("ping", headers=session_headers(sid))
         check("[store] same session works after store recovery",
               status == 200 and "result" in resp, str(status))
+        status, _, data = cli.call("POST", body=[
+            {"jsonrpc": "2.0", "id": "r5-1", "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 42, "method": "ping"},
+        ], headers=session_headers(sid))
+        batch = json.loads(data) if data else None
+        _, _, resp = cli.rpc("tools/call", {
+            "name": "read_inbox",
+            "arguments": {"recipient": "store-ghost", "limit": 10}},
+            headers=session_headers(sid))
+        ghost = json.loads(resp["result"]["content"][0]["text"])
+        check("[store] batch healthy after recovery (ids correlated); "
+              "broken-store notification post never executed",
+              status == 200 and isinstance(batch, list)
+              and [r.get("id") for r in batch] == ["r5-1", 42]
+              and all("result" in r for r in batch)
+              and ghost["messages"] == [],
+              f"{status} {data[:120]} ghost={ghost}")
         # Truncated tombstone: terminating then shortening the
         # tombstone id by one char must NOT resurrect the session.
         status, _, _ = cli.call("DELETE", headers=session_headers(sid))
@@ -1265,7 +1463,7 @@ def store_failure_probe(binary):
             "2025-06-18", headers={"Mcp-Session-Id": sid}, rid=42)
         check("[store] truncated tombstone initialize 500, "
               "id preserved, none issued",
-              status == 500 and "mcp-session-id" not in h
+              status == 500 and no_issuance_ok(h)
               and resp.get("id") == 42, str(status))
         with open(sessions, "wb") as f:
             f.write(terminated)
@@ -1298,13 +1496,49 @@ def store_failure_probe(binary):
             "2025-06-18", headers={"Mcp-Session-Id": sid2}, rid=42)
         check("[store] shortened creation initialize 500, "
               "id preserved, none issued",
-              status == 500 and "mcp-session-id" not in h
+              status == 500 and no_issuance_ok(h)
               and resp.get("id") == 42, str(status))
         with open(sessions, "wb") as f:
             f.write(created)
         status, _, resp = cli.rpc("ping", headers=session_headers(sid2))
         check("[store] restored creation record ping 200 again",
               status == 200 and "result" in resp, str(status))
+        # Lifecycle-inconsistent restored histories fail closed:
+        # ping AND fresh initialize are 500/-32603 with ids
+        # preserved, nothing is appended, and restoring the
+        # consistent history recovers the live session.
+        unknown = "mb-" + "0" * 32
+        assert unknown.encode() not in created
+        for label, extra in (
+                ("creation after termination",
+                 f"-{sid2}\n+{sid2} 2025-06-18\n"),
+                ("termination without creation", f"-{unknown}\n"),
+                ("duplicate termination", f"-{sid2}\n-{sid2}\n"),
+                ("duplicate creation, conflicting version",
+                 f"+{sid2} 2025-03-26\n")):
+            inconsistent = created + extra.encode()
+            with open(sessions, "wb") as f:
+                f.write(inconsistent)
+            status, _, resp = cli.rpc(
+                "ping", headers=session_headers(sid2), rid="ping-23")
+            ping_ok = (status == 500
+                       and resp.get("error", {}).get("code") == -32603
+                       and resp.get("id") == "ping-23")
+            status_i, h, resp_i = cli.initialize("2025-06-18", rid=42)
+            with open(sessions, "rb") as f:
+                after = f.read()
+            with open(sessions, "wb") as f:
+                f.write(created)
+            status_r, _, resp_r = cli.rpc(
+                "ping", headers=session_headers(sid2))
+            check(f"[store] inconsistent history ({label}) 500, "
+                  "no append, recovery after restore",
+                  ping_ok and status_i == 500 and no_issuance_ok(h)
+                  and resp_i.get("error", {}).get("code") == -32603
+                  and resp_i.get("id") == 42
+                  and after == inconsistent
+                  and status_r == 200 and "result" in resp_r,
+                  f"ping={status} init={status_i} recovery={status_r}")
     finally:
         srv.stop()
 
@@ -1382,6 +1616,67 @@ class CountingListener:
         self._thread.join(timeout=2)
         self.sock.close()
         return self.connections
+
+
+def _replacement_handoff(binary, srv, token):
+    """Same-port replacement handoff, owning srv's fixtures.
+
+    Stops srv (keeping its files), spawns a replacement on the
+    same port, and runs the --expect-unauthorized CLI with the
+    ORIGINAL token. The original fixture files are removed in an
+    unconditional finally -- replacement construction failure,
+    bind-retry exhaustion, KeyboardInterrupt, and CLI failure
+    included -- and a constructed replacement is stopped on any
+    exception before ownership passes to the caller. Returns
+    snapshots + the CLI run for the caller's assertions."""
+    orig_port, orig_data = srv.port, srv.data
+    with open(orig_data + ".sessions", "rb") as f:
+        orig_sessions = f.read()
+    with open(orig_data, "rb") as f:
+        orig_messages = f.read()
+    replacement = None
+    try:
+        srv.stop(cleanup=False)
+        replacement = Spawned(binary, strict=False, port=orig_port)
+        with open(replacement.data + ".sessions", "rb") as f:
+            repl_sessions = f.read()
+        with open(replacement.data, "rb") as f:
+            repl_messages = f.read()
+        run = subprocess.run(
+            [sys.executable, os.path.abspath(__file__),
+             "--expect-unauthorized",
+             f"http://127.0.0.1:{orig_port}", token],
+            capture_output=True, text=True, timeout=180)
+        with open(replacement.data + ".sessions", "rb") as f:
+            repl_sessions_after = f.read()
+        with open(replacement.data, "rb") as f:
+            repl_messages_after = f.read()
+        with open(orig_data + ".sessions", "rb") as f:
+            orig_sessions_after = f.read()
+        with open(orig_data, "rb") as f:
+            orig_messages_after = f.read()
+        return {"replacement": replacement, "run": run,
+                "orig_sessions": orig_sessions,
+                "orig_messages": orig_messages,
+                "orig_sessions_after": orig_sessions_after,
+                "orig_messages_after": orig_messages_after,
+                "repl_sessions": repl_sessions,
+                "repl_messages": repl_messages,
+                "repl_sessions_after": repl_sessions_after,
+                "repl_messages_after": repl_messages_after}
+    except BaseException:
+        if replacement is not None:
+            replacement.stop()
+        raise
+    finally:
+        for path in (orig_data, orig_data + ".sessions"):
+            try:
+                if os.path.isdir(path):
+                    os.rmdir(path)
+                else:
+                    os.unlink(path)
+            except OSError:
+                pass
 
 
 def url_mode_probe(binary, expected_checks):
@@ -1466,48 +1761,32 @@ def url_mode_probe(binary, expected_checks):
               f"connections={connections}")
         # Replacement handoff: original dies, a different instance
         # (own store, own unique token) takes the same port, and
-        # the URL-mode CLI still presenting the ORIGINAL token
-        # must fail without writing to either store.
-        orig_port, orig_data = srv.port, srv.data
-        with open(orig_data + ".sessions", "rb") as f:
-            orig_sessions = f.read()
-        with open(orig_data, "rb") as f:
-            orig_messages = f.read()
-        srv.stop(cleanup=False)
+        # the CLI still presenting the ORIGINAL token must prove
+        # contact via an observed structured 401 verdict -- an
+        # unrelated failure before any connection cannot pass --
+        # without writing to either store. Original fixtures are
+        # cleaned by the handoff's finally on every path.
+        handoff = _replacement_handoff(binary, srv, other)
+        replacement = handoff["replacement"]
         srv = None
-        replacement = Spawned(binary, strict=False, port=orig_port)
+        run = handoff["run"]
         check("[url-mode] fixture token unique per instance "
               "(replacement token differs)",
               replacement.token != other and other != TOKEN)
-        with open(replacement.data + ".sessions", "rb") as f:
-            repl_sessions = f.read()
-        with open(replacement.data, "rb") as f:
-            repl_messages = f.read()
-        run = subprocess.run(
-            [sys.executable, os.path.abspath(__file__),
-             f"http://127.0.0.1:{orig_port}", other],
-            capture_output=True, text=True, timeout=180)
-        with open(replacement.data + ".sessions", "rb") as f:
-            repl_sessions_after = f.read()
-        with open(replacement.data, "rb") as f:
-            repl_messages_after = f.read()
-        with open(orig_data + ".sessions", "rb") as f:
-            orig_sessions_after = f.read()
-        with open(orig_data, "rb") as f:
-            orig_messages_after = f.read()
         check("[url-mode] replacement on same port rejects original "
-              "token, neither store changes",
-              run.returncode != 0
-              and repl_sessions_after == repl_sessions
-              and repl_messages_after == repl_messages
-              and orig_sessions_after == orig_sessions
-              and orig_messages_after == orig_messages,
-              f"rc={run.returncode}")
-        for path in (orig_data, orig_data + ".sessions"):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+              "token (observed 401), neither store changes",
+              replacement_rejection_ok(run.returncode, run.stdout)
+              and "Traceback" not in run.stderr
+              and handoff["repl_sessions_after"]
+              == handoff["repl_sessions"]
+              and handoff["repl_messages_after"]
+              == handoff["repl_messages"]
+              and handoff["orig_sessions_after"]
+              == handoff["orig_sessions"]
+              and handoff["orig_messages_after"]
+              == handoff["orig_messages"],
+              f"rc={run.returncode} out={run.stdout.strip()[:120]} "
+              f"err={run.stderr.strip()[:120]}")
     finally:
         if replacement is not None:
             replacement.stop()
@@ -1534,12 +1813,80 @@ def harness_probe():
           != "http://127.0.0.1:9999")
     check("[harness] incomplete session id 'mb-' is invalid",
           not valid_sid("mb-") and valid_sid("mb-" + "a" * 32))
+    exact_401 = json.dumps({"expect_unauthorized": True,
+                            "status": 401, "session_issued": False})
+    check("[harness] replacement proof accepts only observed 401",
+          replacement_rejection_ok(0, exact_401)
+          and not replacement_rejection_ok(0, json.dumps(
+              {"expect_unauthorized": True, "status": 200,
+               "session_issued": True})))
+    check("[harness] replacement proof rejects unrelated failure "
+          "(exit 7 / no verdict / pre-connection error)",
+          not replacement_rejection_ok(7, exact_401)
+          and not replacement_rejection_ok(1, "")
+          and not replacement_rejection_ok(3, json.dumps(
+              {"expect_unauthorized": True, "status": None,
+               "session_issued": False})))
+    # Replacement startup interruption must not leak the original
+    # fixtures: fake srv + Spawned raising KeyboardInterrupt.
+    fd, fake_data = tempfile.mkstemp(suffix=".jsonl")
+    with os.fdopen(fd, "wb") as f:
+        f.write(b"orig-messages")
+    with open(fake_data + ".sessions", "wb") as f:
+        f.write(b"orig-sessions")
+
+    class _FakeSrv:
+        port = 9
+        data = fake_data
+
+        def stop(self, cleanup=True):
+            pass
+
+    real_spawned = globals()["Spawned"]
+
+    def _interrupting_spawned(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    globals()["Spawned"] = _interrupting_spawned
+    try:
+        _replacement_handoff("dummy-binary", _FakeSrv(), "dummy")
+        handoff_interrupted = False
+    except KeyboardInterrupt:
+        handoff_interrupted = True
+    finally:
+        globals()["Spawned"] = real_spawned
+    check("[harness] replacement startup interrupt removes "
+          "original fixtures",
+          handoff_interrupted
+          and not os.path.exists(fake_data)
+          and not os.path.exists(fake_data + ".sessions"))
 
 
 def main():
+    target = sys.argv[1] if len(sys.argv) > 1 else "./mailbox-blood"
+    if target == "--expect-unauthorized":
+        url = sys.argv[2] if len(sys.argv) > 2 else ""
+        port = parse_url_target(url)
+        if port is None or len(sys.argv) != 4:
+            print(json.dumps({"expect_unauthorized": True,
+                              "status": None,
+                              "session_issued": False}))
+            sys.exit(3)
+        try:
+            status, headers, _ = Client(
+                port, sys.argv[3]).initialize("2025-06-18")
+        except OSError:
+            print(json.dumps({"expect_unauthorized": True,
+                              "status": None,
+                              "session_issued": False}))
+            sys.exit(3)
+        issued = headers.count("mcp-session-id") > 0
+        print(json.dumps({"expect_unauthorized": True,
+                          "status": status,
+                          "session_issued": issued}))
+        sys.exit(0 if status == 401 and not issued else 3)
     print("compat_probe: SIMULATOR of MCP client wire behaviour "
           "(not Dot/Gemini/ChatGPT/Muse live; dummy token, loopback)")
-    target = sys.argv[1] if len(sys.argv) > 1 else "./mailbox-blood"
     if "://" in target:
         port = parse_url_target(target)
         if port is None or len(sys.argv) > 3:

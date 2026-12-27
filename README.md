@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (99 checks) and `compat_probe.py` (295 checks). Performance numbers below are Oracle arm64.
+`regression.py` (107 checks) and `compat_probe.py` (306 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -52,7 +52,12 @@ JSON-RPC 2.0 semantics:
   is unreadable, e.g. torn mid-UTF-8 — an ASCII-torn final record still
   reads back the intact records)
 - Batch arrays: response array in request order; notifications inside a
-  batch get no response entry; an all-notification batch is `202` no body
+  batch get no response entry; an all-notification batch is `202` no body.
+  On session-store failure a batch still gets a response array with one
+  `-32603` per identifiable element (exact per-request ids, notifications
+  get no entry, nothing executes); an all-notification POST (single or
+  batch) is `202` no body and is not executed against the unvalidated
+  session
 - Notifications are defined by id absence only: executed, `202`, no
   body — including unknown-method notifications. An id-bearing
   `notifications/*` request is a regular request and gets `-32601`
@@ -72,8 +77,13 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   including an `initialize` carrying such an id (re-initialize
   without it; a live id re-issues fresh); session-store I/O
   failure/corruption (including truncated/malformed persisted
-  session ids in creation records or tombstones) → `500`/`-32603`
-  preserving the JSON-RPC request id, never `404`/resurrection,
+  session ids in creation records or tombstones, and
+  lifecycle-inconsistent histories: duplicate creation, creation
+  after termination, termination without creation, duplicate
+  termination — validated over the whole append-only history
+  before any lookup/append, ids never reused) → `500`/`-32603`
+  preserving each identifiable JSON-RPC request id (batch
+  elements included), never `404`/resurrection,
   and the id recovers with the store; protocol header unsupported
   or mismatching the negotiated session version → `400`
   (live-id `initialize` included, no session issued), absent
@@ -156,7 +166,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (99 checks) covers torn-tail rejection (ASCII and
+`regression.py` (107 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
@@ -168,13 +178,20 @@ listener-ownership-before-write, temp-fixture cleanup, terminated-
 on-initialize 404, session-store failure 500/-32603 + recovery,
 repeated-field header assertions, exception-path server cleanup,
 corrupt/truncated persisted session ids, live-id initialize
-protocol mismatch, KeyboardInterrupt startup cleanup, independent
-assertion floor).
-`compat_probe.py` binary mode is 295 checks (120 default + 120
-strict + 4 harness + 5 occupied-port identity incl. delayed child,
-token-bound replacement and KeyboardInterrupt startup + 8 restart
-(shared issued-id history incl. startup ids) + 14 session-store
-failure/corruption + 23 URL-mode validation/token/replacement
+protocol mismatch, KeyboardInterrupt startup cleanup, batch
+store-failure per-request ids + all-notification 202 without
+execution, lifecycle-inconsistent history fail-closed, exact
+initialize replies, canonical raw Host authority, SIGINT before
+Popen returns, independent assertion floor; CI runs both suites
+under `pipefail` so a failed test process cannot pass via `tee`).
+`compat_probe.py` binary mode is 306 checks (120 default + 120
+strict + 7 harness + 6 occupied-port identity incl. delayed child,
+token-bound replacement, KeyboardInterrupt startup and SIGINT
+before Popen returns + 8 restart
+(shared issued-id history incl. startup ids) + 21 session-store
+failure/corruption/inconsistent-history/batch + 23 URL-mode
+validation/token/replacement (structured observed-401 proof,
+original fixtures cleaned on every handoff path)
 + 1 independent assertion floor); both scripts print their exact
 count and fail below their literal floor constants.
 
