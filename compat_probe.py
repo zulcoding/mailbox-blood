@@ -1746,9 +1746,17 @@ def identity_probe(binary):
         captured = {}
         real_wait = Spawned._wait_identity
 
+        def seed_cleanup_files(data):
+            # Failure is injected before initialize creates any files.
+            paths = (data, data + ".sessions")
+            for path in paths:
+                with open(path, "wb") as f:
+                    f.write(b"dummy cleanup fixture")
+            return paths
+
         def interrupting_wait(self):
             captured["proc"] = self.proc
-            captured["data"] = self.data
+            captured["files"] = seed_cleanup_files(self.data)
             captured["registered"] = self in _LIVE_SPAWNED
             raise KeyboardInterrupt
 
@@ -1764,8 +1772,8 @@ def identity_probe(binary):
               "removes fixtures, unregisters",
               interrupted and captured.get("registered")
               and captured["proc"].poll() is not None
-              and not os.path.exists(captured["data"])
-              and not os.path.exists(captured["data"] + ".sessions"))
+              and all(srv.proc is not captured["proc"] for srv in _LIVE_SPAWNED)
+              and not any(os.path.exists(p) for p in captured["files"]))
         # SIGINT delivered after the real child launches but
         # before Popen returns: SIGINT is blocked across spawn
         # until the handle is stored, so the pending interrupt
@@ -1774,6 +1782,7 @@ def identity_probe(binary):
         real_popen = subprocess.Popen
 
         def interrupting_popen(*args, **kwargs):
+            captured2["files"] = seed_cleanup_files(kwargs["env"]["MAILBOX_BLOOD_DATA"])
             proc = real_popen(*args, **kwargs)
             captured2["proc"] = proc
             os.kill(os.getpid(), signal.SIGINT)
@@ -1798,9 +1807,10 @@ def identity_probe(binary):
             signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
             signal.signal(signal.SIGINT, prev_handler)
         check("[identity] SIGINT before Popen returns kills child, "
-              "unregisters (no orphan)",
+              "removes fixtures, unregisters (no orphan)",
               interrupted2 and "proc" in captured2
               and captured2["proc"].poll() is not None
+              and not any(os.path.exists(p) for p in captured2["files"])
               and all(srv.proc is not captured2["proc"]
                       for srv in _LIVE_SPAWNED))
         # First-response-only protocol mutation: corrupt ONLY the

@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (155 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
+`regression.py` (164 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -113,9 +113,9 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
 
 Storage: `pkg/bsqlite` (pure-Blood SQLite) in WAL mode with
 `synchronous=FULL`. `MAILBOX_BLOOD_DATA` is the database path
-(default `mailbox.db`; a missing database reads as an empty mailbox
-and is created on first write; missing parent directories are
-created). Schema: `messages(id, sender, recipient, subject, body,
+(default `mailbox.db`; an absent main file with no `-wal` or `-shm`
+reads as an empty mailbox and is created on first write; missing
+parent directories are created). Schema: `messages(id, sender, recipient, subject, body,
 acked)`, `acks(id)` (ack records, including ack-before-message),
 `meta(key, value)` (transactional `next_id` counter + import
 marker); indexes on `(recipient, id)` and `(recipient, acked, id)`.
@@ -125,8 +125,10 @@ post transaction, so concurrent posters never share an id and an
 acked id is never reused. Each tool call opens its own connection
 (read-only for read/list except when import is pending); count and
 page share one read snapshot. An existing zero-byte, schema-less, or
-corrupt database fails closed with `-32603` instead of being rebuilt.
-Restoring the database recovers without restarting. Sessions stay in
+corrupt database, or a missing main file with a WAL sidecar, fails
+closed with `-32603` instead of reading empty or being rebuilt. A
+post also fails if `next_id` doesn't exceed every message and ack ID.
+Restoring valid storage recovers without restarting. Sessions stay in
 the append-only `<data>.sessions` sidecar.
 
 Legacy JSONL is import-only: set `MAILBOX_BLOOD_IMPORT_JSONL` to the
@@ -185,7 +187,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (155 checks) covers torn-import rejection (ASCII and
+`regression.py` (164 checks) covers torn-import rejection (ASCII and
 mid-UTF-8) with fix-and-retry recovery, missing-newline import, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write

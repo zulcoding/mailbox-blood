@@ -24,8 +24,8 @@ fn port() -> u16 needs { std.sys.Env } {
 // mailbox.db). MAILBOX_BLOOD_IMPORT_JSONL optionally names a legacy
 // JSONL file imported once into a fresh database (see maybe_import).
 // Every tool call opens its own connection: reads use a read-only
-// connection (a missing database reads as an empty mailbox, exactly
-// like the old missing JSONL file), writes use open_rw. That keeps
+// connection (an absent database with no WAL sidecars reads as an
+// empty mailbox), writes use open_rw. That keeps
 // the old re-read-per-request semantics -- external corruption fails
 // closed with -32603 instead of reading as empty, and restoring the
 // file recovers -- at the cost of bsqlite admission per call, which
@@ -343,10 +343,10 @@ fn open_writer(existed: bool) -> (u64, Option<bsqlite.Database>)
 {
     let db = try { bsqlite.Database.open_rw(data_path())? }
         catch { _ => return (2, .None) }
-    // open_rw is lazy. Recheck the name after opening so a file
-    // that appeared since the caller's existence check isn't initialized.
+    // open_rw is lazy. Recheck before initialization so a newly
+    // appeared main file or orphaned sidecar isn't treated as fresh.
     let ready = try {
-        let initialize = !existed && !(std.sys.Fs.exists(data_path())?)
+        let initialize = !existed && !(data_exists() ?? fail bsqlite.Error.Corrupt)
         prepare_writer(mut db, initialize)?
     } catch { _ => false }
     if !ready {
@@ -361,8 +361,18 @@ fn open_writer(existed: bool) -> (u64, Option<bsqlite.Database>)
     (0, .Some(db))
 }
 
+// Some(false) means fresh; None means an orphaned sidecar or probe failure.
 fn data_exists() -> Option<bool> needs { std.sys.Fs, std.sys.Env } {
-    try { .Some(std.sys.Fs.exists(data_path())?) } catch { _ => .None }
+    let path = data_path()
+    try {
+        if std.sys.Fs.exists(path)? { return .Some(true) }
+        // An orphaned WAL may hold committed data. Even an orphaned
+        // SHM alone isn't a fresh DB. Recheck main for a concurrent creator.
+        if std.sys.Fs.exists("${path}-wal")? || std.sys.Fs.exists("${path}-shm")? {
+            return if std.sys.Fs.exists(path)? { .Some(true) } else { .None }
+        }
+        .Some(false)
+    } catch { _ => .None }
 }
 
 fn msg_json(m: Stored) -> str {
@@ -490,8 +500,18 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
             if next_id == 0 || next_id > 9223372036854775807 {
                 return .None
             }
+            // A parseable counter can still be stale. Refuse to allocate
+            // rather than repair it, including when only an ack reserves the id.
+            let maxima = tx.query(
+                "SELECT COALESCE((SELECT id FROM messages ORDER BY id DESC LIMIT 1), 0), COALESCE((SELECT id FROM acks ORDER BY id DESC LIMIT 1), 0)")?
+            let msg_max = cell_i64(maxima, 0, 0) ?? return .None
+            let ack_max = cell_i64(maxima, 0, 1) ?? return .None
+            let candidate = next_id.to_i64()
+            if candidate <= msg_max || candidate <= ack_max {
+                return .None
+            }
             let params: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.Int(next_id.to_i64()),
+                bsqlite.OwnedVal.Int(candidate),
                 bsqlite.OwnedVal.text(sender.clone()),
                 bsqlite.OwnedVal.text(recipient.clone()),
                 bsqlite.OwnedVal.text(subject.clone()),

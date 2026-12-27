@@ -111,7 +111,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 155
+EXPECTED_CHECKS = 164
 
 
 def free_port():
@@ -929,6 +929,15 @@ def with_data(content):
     return _register_file(path)
 
 
+def cleanup_fixture():
+    # These tests interrupt before any RPC could create either file.
+    path = with_data("")
+    for candidate in (path, path + ".sessions"):
+        with open(candidate, "wb") as f:
+            f.write(b"dummy cleanup fixture")
+    return path
+
+
 MSG1 = json.dumps({"id": 1, "sender": "alice", "recipient": "bob",
                    "subject": "first", "body": "b", "acked": False})
 
@@ -1597,7 +1606,7 @@ check("harness tombstone append rejects creation-removal, "
           _pre, _pre + b"-mb-" + b"b" * 32 + b"\n", _sid_h))
 
 # Exception inside a Server lifetime: child killed, files removed.
-orphan_path = with_data("")
+orphan_path = cleanup_fixture()
 orphan_proc = None
 try:
     with Server(orphan_path) as orphan_srv:
@@ -1742,7 +1751,7 @@ with Server(path) as srv:
 
 # KeyboardInterrupt during startup: registered before _start,
 # BaseException path kills/waits and removes fixtures.
-ki_path = with_data("")
+ki_path = cleanup_fixture()
 ki_captured = {}
 _real_wait_owned = Server._wait_owned
 
@@ -1884,7 +1893,7 @@ with Server(path) as srv:
 
 # SIGINT after child launch but before Popen returns: blocked
 # across spawn until the handle is stored, so no orphan.
-sig_path = with_data("")
+sig_path = cleanup_fixture()
 sig_captured = {}
 _real_popen = subprocess.Popen
 
@@ -2108,12 +2117,15 @@ with Server(path, extra_env={
 # corrupt-database fail-closed, and JSONL import semantics.
 import sqlite3
 import threading
+from contextlib import closing
 
 path = with_data("")
 srv = Server(path)
 _, fresh = srv.tool("read_inbox", {"recipient": "bob"})
-check("bsqlite absent path reads empty without creating a DB",
-      fresh == {"messages": [], "count": 0} and not os.path.exists(path))
+_, fresh_list = srv.tool("list", {})
+check("bsqlite absent path reads and lists empty without creating files",
+      fresh == fresh_list == {"messages": [], "count": 0}
+      and not any(os.path.exists(path + suffix) for suffix in ("", "-wal", "-shm")))
 _, p1 = srv.post(subject="persist-1")
 _, ack1 = srv.tool("ack_message", {"id": p1["id"]})
 srv.restart()
@@ -2214,6 +2226,76 @@ with Server(path) as srv:
               dict(original, acked=True)] and posted["id"] == original["id"] + 1,
           repr((restored, posted))[:300])
 
+def leave_committed_wal(path, mid):
+    # Commit from another process, then exit without a last-close checkpoint.
+    subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute('PRAGMA wal_autocheckpoint=0')
+con.execute("UPDATE messages SET subject = 'wal-only' WHERE id = ?", (sys.argv[2],))
+con.commit()
+os._exit(0)
+""", path, str(mid)], check=True)
+
+
+path = with_data("")
+with Server(path) as srv:
+    _, original = srv.post(subject="before-wal")
+    leave_committed_wal(path, original["id"])
+    wal, shm = path + "-wal", path + "-shm"
+    main_before = db_bytes(path)
+    assert len(db_bytes(wal)) > 32 and os.path.exists(shm)
+    os.replace(path, path + ".saved")
+    for label, omit in (("WAL+SHM", None), ("WAL only", shm), ("SHM only", wal)):
+        if omit:
+            os.replace(omit, omit + ".saved")
+        before = tuple(db_bytes(p, missing_ok=True) for p in (wal, shm))
+        replies = (srv.tool("read_inbox", {"recipient": "bob"}),
+                   srv.tool("list", {}), srv.post(subject="must-not-appear"),
+                   srv.tool("ack_message", {"id": original["id"]}))
+        check(f"bsqlite missing main with {label} fails closed without changing files",
+              all(storage_error(reply, "read") for reply in replies)
+              and not os.path.exists(path)
+              and tuple(db_bytes(p, missing_ok=True) for p in (wal, shm)) == before,
+              repr(replies)[:300])
+        if omit:
+            os.replace(omit + ".saved", omit)
+    os.replace(path + ".saved", path)
+    _, restored = srv.tool("read_inbox", {"recipient": "bob"})
+    check("bsqlite restoring only main recovers the committed WAL update",
+          restored == {"messages": [dict(original, subject="wal-only")], "count": 1}
+          and db_bytes(path) == main_before, repr(restored)[:300])
+
+
+for table, fixture, stale_counters in (
+        ("acks", '{"ack":10}\n', (10,)),
+        ("messages", json.dumps(dict(json.loads(MSG1), id=10)) + "\n", (10, 9))):
+    with Server(with_data(fixture), legacy=True) as srv:
+        srv.tool("list", {})  # Import before tampering with the counter.
+        select_counter = "SELECT value FROM meta WHERE key = 'next_id'"
+        update_counter = "UPDATE meta SET value = ? WHERE key = 'next_id'"
+        with closing(sqlite3.connect(srv.db_path)) as con:
+            saved_counter = con.execute(select_counter).fetchone()[0]
+        assert saved_counter == "11"
+        expected_ids = {t: [(10,)] if t == table else [] for t in ("messages", "acks")}
+        for stale in stale_counters:
+            with closing(sqlite3.connect(srv.db_path)) as con, con:
+                con.execute(update_counter, (str(stale),))
+            rejected = srv.post(subject="must-not-appear")
+            with closing(sqlite3.connect(srv.db_path)) as con:
+                counter = con.execute(select_counter).fetchone()[0]
+                ids = {t: con.execute(f"SELECT id FROM {t} ORDER BY id").fetchall()
+                       for t in ("messages", "acks")}
+            check(f"bsqlite next_id={stale} at/below {table} max fails without mutation",
+                  storage_error(rejected, "write") and counter == str(stale)
+                  and ids == expected_ids, repr((rejected, counter, ids))[:300])
+        with closing(sqlite3.connect(srv.db_path)) as con, con:
+            con.execute(update_counter, (saved_counter,))
+        _, posted = srv.post(subject="after-counter-restore")
+        check(f"bsqlite restored counter above {table} max allocates id 11",
+              posted is not None and posted["id"] == 11, repr(posted))
+
+
 _import_fixture = (
     MSG1 + "\n"
     + '{"ack" : 1}\n'
@@ -2232,14 +2314,7 @@ check("bsqlite import preserves ids/acked, ack-only pushes counter",
 # Leave committed frames from a second process in the WAL without a
 # last-connection checkpoint. A completed-import read must see them
 # without checkpointing them itself, even with the source unavailable.
-subprocess.run([sys.executable, "-c", """
-import os, sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-con.execute('PRAGMA wal_autocheckpoint=0')
-con.execute("UPDATE messages SET subject = 'wal-only' WHERE id = 10")
-con.commit()
-os._exit(0)
-""", srv.db_path], check=True)
+leave_committed_wal(srv.db_path, 10)
 os.unlink(srv.import_path)
 wal = srv.db_path + "-wal"
 main_before, wal_before = db_bytes(srv.db_path), db_bytes(wal)
