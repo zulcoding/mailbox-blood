@@ -23,11 +23,66 @@ fn read_all() -> str needs { std.sys.Fs, std.sys.Env } {
     try { std.sys.Fs.read_text(data_path())? } catch { _ => "" }
 }
 
+// Classify one JSONL line consistently everywhere (load, ack, allocator):
+// (valid, ack_id, msg_id). A message must be a JSON object covering the
+// whole line with id>0 and string sender/recipient/subject/body. An ack
+// record is an object with ack>0 and no message id; whitespace variants
+// like {"ack" : 1} parse the same as {"ack":1}. Anything else is invalid
+// (e.g. a torn final line from a crashed append).
+fn classify(line: str) -> (bool, u64, u64) {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+    let k = try { cur.kind()? } catch { _ => return (false, 0, 0) }
+    if !(k is .Object) {
+        return (false, 0, 0)
+    }
+    let raw = try { cur.raw()? } catch { _ => return (false, 0, 0) }
+    if raw.len != line.len() {
+        return (false, 0, 0)
+    }
+    let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
+    if mid > 0 {
+        let ok = req_str(cur, "sender") is .Some(_)
+            && req_str(cur, "recipient") is .Some(_)
+            && req_str(cur, "subject") is .Some(_)
+            && req_str(cur, "body") is .Some(_)
+        return (ok, 0, if ok { mid } else { 0 })
+    }
+    let ack = try { cur.u64_or("ack", 0)? } catch { _ => 0 }
+    if ack > 0 {
+        return (true, ack, 0)
+    }
+    (false, 0, 0)
+}
+
+// Append one record. A damaged (torn) tail is rejected before appending,
+// so a post never reports success for a record glued onto a broken line.
+// A valid final record missing its newline is repaired with a separator.
 fn append_line(line: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let existing = read_all()
+    let prefix = ""
+    if existing.len() > 0 && !existing.ends_with("\n") {
+        let tail = existing.clone()
+        let last_nl: i64 = -1
+        let i: u64 = 0
+        while i < existing.len() {
+            if existing.byte(i) == 10 {
+                last_nl = i.to_i64()
+            }
+            i += 1
+        }
+        let start = if last_nl >= 0 { (last_nl + 1).to_u64() } else { 0 }
+        tail = existing[start..existing.len()].clone()
+        let (valid, _, _) = classify(tail)
+        if !valid {
+            return false
+        }
+        prefix = "\n"
+    }
     try {
         let fd = std.sys.Fs.open(data_path(), std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        let payload = line.clone()
+        let payload = prefix.clone()
+        payload.push(line)
         payload.push("\n")
         std.sys.Fs.write_all(fd, payload)?
         true
@@ -63,16 +118,18 @@ fn load_lines(filter_recipient: str, only_id: u64) -> (Vec<str>, Vec<u64>)
     let lines: Vec<str> = []
     let acked_ids: Vec<u64> = []
     for line in lines_of(read_all()) {
-        let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
-        let ack = try { cur.u64_or("ack", 0)? } catch { _ => 0 }
+        let (valid, ack, mid) = classify(line.clone())
+        if !valid {
+            continue
+        }
         if ack > 0 {
             acked_ids.push(ack)
             continue
         }
-        let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
         if mid == 0 || (only_id > 0 && mid != only_id) {
             continue
         }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
         if filter_recipient.len() > 0 {
             let to = try { cur.str_or("recipient", "")? } catch { _ => "" }
             if to != filter_recipient {
@@ -210,22 +267,20 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
     if sender.len() == 0 || recipient.len() == 0 {
         return rpc_error(id_raw, -32602, "invalid params: sender and recipient must be non-empty")
     }
-    // Ids are appended in increasing order: the last message line holds the
-    // max id. Fall back to a full scan if it does not parse.
-    let next_id: u64 = 1
-    let last_msg: str = ""
+    // Allocate from validated ids only, counting ack records too: a
+    // restored {"ack" : 1} with no message must not let the next post
+    // reuse id 1 and inherit that ack.
+    let max_id: u64 = 0
     for line in lines_of(read_all()) {
-        if !line.starts_with("{\"ack\":") {
-            last_msg = line.clone()
+        let (valid, ack, mid) = classify(line)
+        if valid && ack > max_id {
+            max_id = ack
+        }
+        if valid && mid > max_id {
+            max_id = mid
         }
     }
-    if last_msg.len() > 0 {
-        let cur = std.json.Cursor.new(std.bytes.of_str(last_msg.clone()))
-        let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
-        if mid > 0 {
-            next_id = mid + 1
-        }
-    }
+    let next_id = max_id + 1
     let msg = Stored { id: next_id, sender: sender, recipient: recipient.clone(), subject: subject, body: body, acked: false }
     let line = msg_json(msg)
     if !append_line(line.clone()) {
@@ -375,18 +430,16 @@ fn process_one(cur: std.json.Cursor) -> Option<str>
             return .None
         }
     }
-    let is_notification = !has_id || method.starts_with("notifications/")
+    // Only id absence makes a notification. An id-bearing
+    // notifications/* request is a regular request: unknown method
+    // gets -32601 with its id, never a silent 202.
+    let is_notification = !has_id
     let response: str = match method {
         "initialize" => rpc_result(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mailbox-blood\",\"version\":\"0.2.0\"}}")
         "ping" => rpc_result(id_raw, "{}")
         "tools/list" => rpc_result(id_raw, tools_list_json())
         "tools/call" => tool_call(id_raw, cur)
-        _ => {
-            if method.starts_with("notifications/") {
-                return .None
-            }
-            rpc_error(id_raw, -32601, "method not found")
-        }
+        _ => rpc_error(id_raw, -32601, "method not found")
     }
     if is_notification {
         .None
@@ -468,14 +521,64 @@ fn heartbeat_ms() -> u64 needs { std.sys.Env } {
     if n > 0 { n } else { 15000 }
 }
 
-fn query_recipient(req: http.Request) -> str {
-    let q = try { std.text.from_utf8_slice(req.query())? } catch { _ => return "" }
-    for part in q.split("&") {
-        if part.starts_with("recipient=") {
-            return part[10..part.len()].clone()
+fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_i64()
+    } else if b >= 97 && b <= 102 {
+        (b - 87).to_i64()
+    } else if b >= 65 && b <= 70 {
+        (b - 55).to_i64()
+    } else {
+        -1
+    }
+}
+
+// Percent-decode a query value (+ means space). .None = invalid encoding.
+fn url_decode(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 37 {
+            if i + 2 >= bytes.len() {
+                return .None
+            }
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            if hi < 0 || lo < 0 {
+                return .None
+            }
+            out.push((hi * 16 + lo).to_u8())
+            i += 3
+        } else if b == 43 {
+            out.push(32)
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
         }
     }
-    ""
+    try { .Some(std.text.from_utf8_slice(out)?) } catch { _ => .None }
+}
+
+// (present, valid, value): absent filter = global stream; present but
+// empty or undecodable = invalid (400), never silently global.
+fn query_recipient(req: http.Request) -> (bool, bool, str) {
+    let q = try { std.text.from_utf8_slice(req.query())? } catch { _ => return (false, false, "") }
+    for part in q.split("&") {
+        if part.starts_with("recipient=") {
+            let raw = part[10..part.len()].clone()
+            if raw.len() == 0 {
+                return (true, false, "")
+            }
+            match url_decode(raw) {
+                .Some(v) => return (true, v.len() > 0, v),
+                .None => return (true, false, ""),
+            }
+        }
+    }
+    (false, true, "")
 }
 
 layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } {
@@ -504,8 +607,11 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } 
                 if (req.bearer() ?? "") != token() {
                     return http.Outcome.Reply(json_response(401, "{\"error\":\"unauthorized\"}"))
                 }
-                let recipient = query_recipient(req)
-                let topic = if recipient.len() > 0 {
+                let (present, valid, recipient) = query_recipient(req)
+                if present && !valid {
+                    return http.Outcome.Reply(json_response(400, "{\"error\":\"invalid recipient filter\"}"))
+                }
+                let topic = if present {
                     let t = "inbox:"
                     t.push(recipient)
                     t

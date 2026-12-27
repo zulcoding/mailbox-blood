@@ -2,9 +2,13 @@
 """Smoke + bench for mailbox-blood (JSON-RPC 2.0 + live SSE). Stdlib only.
 
 Usage:
+  smoke_bench.py --seed <data_file>         write 1000-message bob fixture
   smoke_bench.py [base_url] [token] [n]     full smoke, SSE live, bench c1+c10
   smoke_bench.py --persist-check [base_url] [token]
       after a restart: the smoke message must still be readable + acked
+
+Server must run with MAILBOX_BLOOD_HEARTBEAT_MS=1000 (heartbeat assert
+waits 3s) and MAILBOX_BLOOD_DATA pointing at the seeded fixture file.
 
 Defaults: http://127.0.0.1:18110 dummy-token 1000
 Bench fixture: server data file pre-seeded with 1000 messages to bob,
@@ -257,6 +261,18 @@ def smoke():
     resp = json.loads(data)
     check("batch mixed -> 2 responses", status == 200 and isinstance(resp, list) and len(resp) == 2
           and resp[0]["id"] == 1 and resp[1]["id"] == "two", data[:160])
+    _, resp = rpc(c, "notifications/unknown", rid=77)
+    check("notifications/* with id -32601 id kept", err_code(resp) == -32601 and resp["id"] == 77,
+          json.dumps(resp))
+    status, data = call(c, "POST", "/mcp", [
+        {"jsonrpc": "2.0", "method": "ping"},
+        {"jsonrpc": "2.0", "id": 78, "method": "notifications/unknown"},
+        {"jsonrpc": "2.0", "id": 79, "method": "ping"}])
+    resp = json.loads(data)
+    check("batch notification + id-bearing notifications/* + ping",
+          isinstance(resp, list) and len(resp) == 2
+          and err_code(resp[0]) == -32601 and resp[0]["id"] == 78 and resp[1]["id"] == 79,
+          data[:160])
     status, data = call(c, "POST", "/mcp", [{"jsonrpc": "2.0", "method": "ping"},
                                             {"jsonrpc": "2.0", "method": "notifications/initialized"}])
     check("batch all notifications 202 no body", status == 202 and data == "", f"{status} {data!r}")
@@ -293,9 +309,19 @@ def sse_smoke():
     frame = sse.read_message_event(timeout=5)
     check("sse ack event", frame is not None and "event: ack" in frame and '"acked":true' in frame, repr(frame))
 
-    # heartbeat: server run with MAILBOX_BLOOD_HEARTBEAT_MS=1000 in bench harness
-    frame = sse.read_event(timeout=3)
-    check("sse heartbeat frame", frame is not None, repr(frame))
+    # heartbeat: server run with MAILBOX_BLOOD_HEARTBEAT_MS=1000.
+    # Strict: must see the actual ": keepalive" comment line; an empty
+    # frame (EOF) or any other frame does not count.
+    deadline = time.time() + 3
+    frame = None
+    while time.time() < deadline:
+        got = sse.read_event(timeout=max(0.1, deadline - time.time()))
+        if got is None or got == "":
+            break
+        if any(line.strip() == ": keepalive" for line in got.splitlines()):
+            frame = got
+            break
+    check("sse heartbeat : keepalive comment", frame is not None, repr(frame))
     sse.close()
 
     # recipient filter + disconnect cleanup
@@ -322,18 +348,24 @@ def sse_smoke():
 def bench_one(label, fn, clients, n):
     per = n // clients
     times = []
+    errors = []
     lock = threading.Lock()
 
     def worker():
         c = conn()
         local = []
-        for i in range(per):
-            s = time.perf_counter()
-            fn(c, i)
-            local.append((time.perf_counter() - s) * 1000)
-        c.close()
-        with lock:
-            times.extend(local)
+        try:
+            for i in range(per):
+                s = time.perf_counter()
+                fn(c, i)
+                local.append((time.perf_counter() - s) * 1000)
+        except Exception as e:  # timeout/assert/conn: cell is invalid
+            with lock:
+                errors.append(f"{type(e).__name__}: {e}")
+        finally:
+            c.close()
+            with lock:
+                times.extend(local)
 
     threads = [threading.Thread(target=worker) for _ in range(clients)]
     t0 = time.perf_counter()
@@ -343,6 +375,10 @@ def bench_one(label, fn, clients, n):
         t.join()
     wall = time.perf_counter() - t0
     total = per * clients
+    if errors or len(times) != total:
+        check(f"bench {label} c{clients} complete", False,
+              f"completed {len(times)}/{total} errors={errors[:3]}")
+        return
     print(f"bench {label} c{clients} n={total} p50={statistics.median(times):.3f}ms "
           f"p99={pct(times, 0.99):.3f}ms mean={statistics.mean(times):.3f}ms rps={total / wall:.0f}")
 
@@ -383,7 +419,19 @@ def persist_check():
     c.close()
 
 
+def seed(path):
+    with open(path, "w") as f:
+        for i in range(1, 1001):
+            f.write(json.dumps({"id": i, "sender": "seed", "recipient": "bob",
+                                "subject": f"seed-{i}", "body": "x" * 64,
+                                "acked": False}) + "\n")
+    print(f"seeded 1000 messages to bob in {path}")
+
+
 if __name__ == "__main__":
+    if "--seed" in sys.argv:
+        seed(sys.argv[sys.argv.index("--seed") + 1])
+        sys.exit(0)
     if PERSIST:
         persist_check()
     else:

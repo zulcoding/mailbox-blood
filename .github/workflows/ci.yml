@@ -1,11 +1,7 @@
 name: ci
 
-# Honest scope: the Blood 0.0.24 toolchain has no pinned, checksummed
-# installer artifact we can reproduce on a GitHub runner (upstream
-# install.sh tracks HEAD), so CI does NOT compile main.blood.
-# `blood check` + the ~55-assert smoke/bench are verified on Oracle
-# arm64 (see README/COMPARE.md). CI guards what it can really check:
-# smoke script syntax, required files, pinned-version docs, secret scan.
+# Pinned Blood 0.0.24 release tarball (checksummed), unlike the upstream
+# installer which tracks HEAD. CI really compiles + smokes + regression.
 
 on:
   push:
@@ -23,28 +19,55 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Smoke script compiles
-        run: python3 -m py_compile smoke_bench.py
-      - name: Required files present
+      - name: Download pinned Blood 0.0.24
         run: |
-          for f in main.blood package.blood README.md COMPARE.md AGENTS.md LICENSE smoke_bench.py; do
+          curl -fsSL -o blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  blood.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/blood && tar xzf blood.tar.gz -C /tmp/blood
+          /tmp/blood/blood --version
+      - name: blood check + build
+        run: |
+          /tmp/blood/blood pkg lock
+          /tmp/blood/blood check
+          /tmp/blood/blood build --release --opt 3 -o mailbox-blood
+      - name: Smoke + bench (seeded fixture, 1s heartbeat)
+        run: |
+          python3 -m py_compile smoke_bench.py regression.py
+          python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl
+          MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
+            MAILBOX_BLOOD_PORT=18110 MAILBOX_BLOOD_HEARTBEAT_MS=1000 \
+            ./mailbox-blood &
+          echo $! > /tmp/mb.pid
+          sleep 1
+          python3 smoke_bench.py http://127.0.0.1:18110 dummy-token 100
+          kill "$(cat /tmp/mb.pid)"
+          sleep 1
+          MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
+            MAILBOX_BLOOD_PORT=18110 MAILBOX_BLOOD_HEARTBEAT_MS=1000 \
+            ./mailbox-blood &
+          echo $! > /tmp/mb.pid
+          sleep 1
+          python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
+          kill "$(cat /tmp/mb.pid)"
+      - name: Regression (torn tail, ack spacing, SSE decode, -32603)
+        run: python3 regression.py ./mailbox-blood
+      - name: Required files + pins
+        run: |
+          for f in main.blood package.blood README.md COMPARE.md AGENTS.md LICENSE smoke_bench.py regression.py; do
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
-      - name: Toolchain version pinned in docs
-        run: |
           grep -q "0.0.24" README.md
           grep -q "65b46083" README.md
           grep -qi "spike" AGENTS.md
-      - name: Secret scan (no real credentials in repo)
-        run: |
-          if grep -RInE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
-              --exclude-dir=.git .; then
-            echo "possible secret found"; exit 1
-          fi
-          echo "secret scan clean"
-      - name: JSON-RPC surface documented
-        run: |
           for code in 32700 32600 32601 32602 32603; do
             grep -q "$code" README.md || { echo "error code $code undocumented"; exit 1; }
             grep -q "$code" main.blood || { echo "error code $code not in main.blood"; exit 1; }
           done
+      - name: Secret scan (no real credentials in repo)
+        run: |
+          if grep -RInE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
+              --exclude-dir=.git --exclude=blood.tar.gz --exclude=mailbox-blood .; then
+            echo "possible secret found"; exit 1
+          fi
+          echo "secret scan clean"

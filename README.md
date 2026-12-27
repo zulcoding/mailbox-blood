@@ -4,10 +4,11 @@ Experimental mailbox MCP server in the Blood language. Spike only — Blood is
 pre-alpha (0.0.24 tested, #65b46083), TLS/crypto unaudited, adoption WATCH.
 The live mailbox stays on Python/FastMCP + SQLite (mailbox.rizeva.my.id);
 this never touches it. Head-to-head numbers: [COMPARE.md](COMPARE.md).
-CI note: GitHub CI cannot reproducibly install the pinned Blood 0.0.24
-toolchain (upstream installer tracks HEAD), so CI checks the smoke
-script, docs pins and secret scan only — `blood check` + smoke/bench are
-verified on Oracle arm64, not in CI.
+CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
+Linux x86-64 release archive (sha256 verified in the workflow; the
+upstream installer tracks HEAD and is not used), then runs
+`blood check`, release build, seeded smoke/bench, restart persist-check
+and `regression.py`. Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -27,7 +28,9 @@ MCP over HTTP (JSON-RPC 2.0, hand-rolled on `pkg/http` `http.Exchange` +
     repeat; unknown id → tool `isError`); publishes SSE `ack` event
 - `GET /events` — Bearer auth; **live** SSE stream (`Outcome.Sse` +
   `SseHub` subscribe/publish). Optional `?recipient=<name>` subscribes to
-  that inbox only; without it, all messages + acks. Heartbeat comment
+  that inbox only (value is percent-decoded, so `Bob%20Smith` matches
+  recipient `Bob Smith`); absent filter = all messages + acks; present
+  but empty/undecodable filter = `400`. Heartbeat comment
   (`: keepalive`) every `MAILBOX_BLOOD_HEARTBEAT_MS` (default 15000).
   Disconnect cleanup via `Exchange.on_close` → `SseHub.unsubscribe_all`
   (the runtime also unsubscribes closed streams).
@@ -43,15 +46,21 @@ JSON-RPC 2.0 semantics:
 - `-32603` internal error (storage write failure)
 - Batch arrays: response array in request order; notifications inside a
   batch get no response entry; an all-notification batch is `202` no body
-- Notifications (no `id`, or `notifications/*`): executed, `202`, no body —
-  including unknown-method notifications. Structurally invalid requests
+- Notifications are defined by id absence only: executed, `202`, no
+  body — including unknown-method notifications. An id-bearing
+  `notifications/*` request is a regular request and gets `-32601`
+  with its id. Structurally invalid requests
   still get `-32600` even without id (JSON-RPC 2.0 batch example)
 - `id` string/number/null preserved exactly (raw JSON echoed)
 
 Storage: append-only JSONL file (`MAILBOX_BLOOD_DATA`, default
 `mailbox.jsonl`), re-read on every request, so restart persistence is free.
 Ack appends a `{"ack":<id>}` record; read/list merge it into `acked`.
-Ids are `max(id)+1` (last message line; ids append in increasing order).
+Records are classified by parsing (whitespace variants like
+`{"ack" : 1}` count); ids allocate as `max(validated message/ack id)+1`,
+so an acked id is never reused. A torn/invalid final line rejects the
+append with `-32603` instead of gluing a new record onto it; a valid
+final record missing its newline is repaired with a separator.
 Port via `MAILBOX_BLOOD_PORT` (default 18110).
 
 ## Build (verified Oracle arm64, Ubuntu 24.04 container, clang 18)
@@ -60,9 +69,18 @@ Port via `MAILBOX_BLOOD_PORT` (default 18110).
 blood pkg lock        # needs git on PATH
 blood check           # ok
 blood build --release --opt 3 -o mailbox-blood
-MAILBOX_BLOOD_TOKEN=dummy-token ./mailbox-blood
+python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl   # 1000 msgs to bob
+MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
+  MAILBOX_BLOOD_HEARTBEAT_MS=1000 ./mailbox-blood &
 python3 smoke_bench.py http://127.0.0.1:18110 dummy-token 1000
+python3 regression.py ./mailbox-blood
+# restart with same env, then:
+python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
 ```
+
+Fresh-start notes: the bench asserts `count >= 1000`, so seed first;
+the heartbeat assert waits 3 s for the `: keepalive` comment, so run
+with `MAILBOX_BLOOD_HEARTBEAT_MS=1000` (server default is 15000).
 
 Binary 1,116,352 B (1.06 MiB, already stripped; was 0.88 MiB before
 Exchange/SseHub), RSS 2,220 KiB idle, 4,116 KiB after bench,
@@ -70,19 +88,24 @@ startup-to-healthz ~29 ms including process spawn + poll.
 
 ## Smoke (2026-12-27, Oracle arm64 container loopback)
 
-`smoke_bench.py` asserts ~55 cases, all pass: healthz, 401s, initialize,
+`smoke_bench.py` asserts ~58 cases, all pass: healthz, 401s, initialize,
 ping, tools/list (4 tools), post→read→list with `acked:false`, ack →
 `acked:true` in read+list, ack idempotent + not-found `isError`, every
 JSON-RPC error code above (14 invalid-params shapes), id preservation
 (string/number/null), notifications (202, side effect stored), mixed and
-all-notification batches, live SSE (subscribe → post from another
+all-notification batches, id-bearing `notifications/*` → `-32601`
+(single + mixed batch), live SSE (subscribe → post from another
 connection → event; ack event; `: keepalive` heartbeat at 1 s test
 interval; `?recipient=` filter both ways; disconnect then post OK), and
 after kill+restart the smoke message is still readable with `acked:true`
 (`--persist-check`).
 
 SSE post→event latency (10 posts, same container): median 0.54 ms,
-max 1.10 ms.
+max 1.10 ms. The timer starts before the synchronous post call, so
+this includes the post round-trip, not just event delivery.
+`regression.py` covers torn-tail rejection, missing-newline repair,
+ack-spacing id allocation, SSE recipient decoding/absent-vs-empty,
+and storage-write failure `-32603`.
 
 ## Bench 2026-12-27 (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)

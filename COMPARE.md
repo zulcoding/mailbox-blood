@@ -26,16 +26,20 @@ main has no landing page/icon/PWA. File attachments are in main (PR #7).
 | healthz | 0.104 / 0.224 ms | 0.467 / 1.059 ms | — | 3.132 / 11.726 ms |
 | post_message 64 B | **0.643 / 0.863 ms** (1522 rps) | 2.862 / 6.355 ms (306 rps) | **6.715 / 14.993 ms** (1305 rps) | 28.0–35.2 / 191–291 ms (233–294 rps) |
 | read/list limit=5 @1000 msgs | **1.098 / 1.506 ms** (896 rps) | 2.993 / 5.734 ms (313 rps) | **8.034 / 16.401 ms** (list, 1104 rps) | 33.689 / 73.327 ms (@3000 msgs, 276 rps) |
-| SSE post→event | **0.542 ms median**, max 1.100 (10 posts) | 4.495 ms p50, 9.711 p99 (20, incl. post RTT) | — | — |
+| SSE post→event | **0.542 ms median**, max 1.100 (10 posts, incl. post RTT) | 4.495 ms p50, 9.711 p99 (20, incl. post RTT) | — | — |
 | binary / image | **1.06 MiB** binary | 188.2 MiB image | | |
 | RSS idle / after bench | **2.2 / 4.0 MiB** | 50.6 / 60.6 MB | | |
-| startup → ready | **~29 ms** | 1.37 s (restart 1.83 s) | | |
+| startup → ready | **~29 ms** (process spawn → healthz) | 1.37 s (container start → ready; restart 1.83 s) | | |
 | restart persistence | PASS (acked msg readable) | PASS (4020 msgs before/after) | | |
 | storage | JSONL, O(file) scan per read/post | SQLite WAL indexed; 6.19 MB @4020 msgs incl. uncheckpointed WAL | | |
 
 Caveats: same-box loadgen on a shared host (loadavg ~0.1–2.1 during runs),
-so treat ratios as directional, not absolute. SSE latency definitions
-differ (ours includes the post round-trip), direction still Blood. Both
+so treat ratios as directional, not absolute. Both SSE timers start
+before the synchronous post call, so both include the post round-trip.
+Startup is not like-for-like: Blood is process spawn → healthz, ours is
+container start → ready. Bench cells that fail or complete short are
+now rejected as failures instead of printing numbers (these runs
+completed full n=1000). Both
 sides serialize at c10 (Blood: reactor-thread handler; ours: single
 uvicorn + process-wide DB lock) — throughput stays flat, latency ~10× c1.
 Ours' own DB write is only ~0.1 ms (`write_avg_ms`); most of its post
