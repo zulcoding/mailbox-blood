@@ -698,6 +698,12 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
         http.Ticker.None,
         Exchange.Mb,
     } {
+        // Fail fast: an explicitly empty token would compare equal to a
+        // missing bearer ("") and silently disable auth on /mcp + /events.
+        if token() == "" {
+            std.sys.Stdio.eprintln("mailbox-blood: MAILBOX_BLOOD_TOKEN is empty; refusing to start (auth would be disabled)")
+            std.sys.Process.exit(2)
+        }
         let p = port()
         std.sys.Stdio.eprintln("mailbox-blood on ${std.text.show(p)}")
         http.serve_exchange(p)?

@@ -16,6 +16,8 @@ Spawns disposable instances on loopback ports with crafted data files
   8. SSE bare ?recipient (no =) -> 400, never global
   9. SSE encoded key ?recip%69ent= routes as filter; duplicate
      recipient filters -> 400, never global/first-wins
+ 10. MAILBOX_BLOOD_TOKEN="" -> startup refuses (exit != 0, nothing served);
+     empty token must never equal a missing bearer on /mcp or /events
 """
 import http.client
 import json
@@ -261,6 +263,38 @@ status, _ = srv.sse_status_and_events(
     "/events?recipient=bob&recip%69ent=carol", [])
 check("sse duplicate encoded recipient 400", status == 400, str(status))
 srv.stop()
+
+# 10. empty token -> refuse to start, serve nothing
+PORT[0] += 1
+empty_port = PORT[0]
+env = dict(os.environ, MAILBOX_BLOOD_TOKEN="",
+           MAILBOX_BLOOD_DATA=with_data(""),
+           MAILBOX_BLOOD_PORT=str(empty_port),
+           MAILBOX_BLOOD_HEARTBEAT_MS="1000")
+proc = subprocess.Popen([BIN], env=env, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True)
+try:
+    out, _ = proc.communicate(timeout=10)
+    exited = proc.returncode not in (0, None)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    out, _ = proc.communicate()
+    exited = False
+check("empty token startup refused", exited,
+      f"rc={proc.returncode} out={out.strip()[:160]}")
+check("empty token error names the env var",
+      "MAILBOX_BLOOD_TOKEN" in out, out.strip()[:160])
+served = False
+try:
+    c = http.client.HTTPConnection("127.0.0.1", empty_port, timeout=2)
+    c.request("POST", "/mcp", json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        {"Content-Type": "application/json"})
+    served = c.getresponse().status == 200
+    c.close()
+except OSError:
+    served = False
+check("empty token serves no unauthenticated /mcp", not served)
 
 print("RESULT", "FAIL " + ",".join(FAILURES) if FAILURES else "ALL PASS")
 sys.exit(1 if FAILURES else 0)

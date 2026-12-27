@@ -16,7 +16,8 @@ MCP over HTTP (JSON-RPC 2.0, hand-rolled on `pkg/http` `http.Exchange` +
 `http.SseHub.Memory`):
 
 - `GET /healthz` — no auth
-- `POST /mcp` — Bearer auth (`MAILBOX_BLOOD_TOKEN`, default `dummy-token`);
+- `POST /mcp` — Bearer auth (`MAILBOX_BLOOD_TOKEN`, default `dummy-token`;
+  explicitly empty token refuses startup, never disables auth);
   methods `initialize`, `ping`, `tools/list`, `tools/call`,
   `notifications/*`; tools:
   - `post_message(sender, recipient, subject, body)` → stored message
@@ -43,8 +44,10 @@ JSON-RPC 2.0 semantics:
 - `-32601` method not found (only when the request has an id)
 - `-32602` invalid params (params/arguments not an object, missing/unknown
   tool, missing/wrong-typed required fields, negative/non-integer limit)
-- `-32603` internal error (storage read or write failure; torn/corrupt
-  data file fails closed on read and post)
+- `-32603` internal error (storage read or write failure; appends fail
+  closed on any torn/corrupt tail; reads fail closed only when the file
+  is unreadable, e.g. torn mid-UTF-8 — an ASCII-torn final record still
+  reads back the intact records)
 - Batch arrays: response array in request order; notifications inside a
   batch get no response entry; an all-notification batch is `202` no body
 - Notifications are defined by id absence only: executed, `202`, no
@@ -61,7 +64,10 @@ Records are classified by parsing (whitespace variants like
 `{"ack" : 1}` count); ids allocate as `max(validated message/ack id)+1`,
 so an acked id is never reused. A torn/invalid final line rejects the
 append with `-32603` instead of gluing a new record onto it; a valid
-final record missing its newline is repaired with a separator.
+final record missing its newline is repaired with a separator. Reads
+distinguish tear kinds: an ASCII-torn final record is skipped and the
+intact records still read normally, while a tear mid-UTF-8 makes the
+whole file unreadable, so reads and posts both fail `-32603`.
 Port via `MAILBOX_BLOOD_PORT` (default 18110).
 
 ## Build (verified Oracle arm64, Ubuntu 24.04 container, clang 18)
