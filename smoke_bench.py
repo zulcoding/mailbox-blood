@@ -87,8 +87,32 @@ def rpc(c, method, params=None, rid=1, omit_id=False):
     return status, strict_loads(data) if data else None
 
 
+def tool_shape_ok(resp, rid=1):
+    """Complete tool content shape this server emits: exact
+    envelope, result exactly {content, isError} with isError a
+    bool, content exactly one {type: "text", text: str} item.
+    An appended null item or image-typed block fails."""
+    if not isinstance(resp, dict) \
+            or set(resp) != {"jsonrpc", "id", "result"} \
+            or resp.get("jsonrpc") != "2.0" or resp.get("id") != rid \
+            or type(resp.get("id")) is not type(rid):
+        return False
+    result = resp.get("result")
+    if not isinstance(result, dict) \
+            or set(result) != {"content", "isError"} \
+            or not isinstance(result.get("isError"), bool):
+        return False
+    content = result.get("content")
+    return (isinstance(content, list) and len(content) == 1
+            and isinstance(content[0], dict)
+            and set(content[0]) == {"type", "text"}
+            and content[0].get("type") == "text"
+            and isinstance(content[0].get("text"), str))
+
+
 def tool(c, name, args, rid=1):
     status, resp = rpc(c, "tools/call", {"name": name, "arguments": args}, rid)
+    assert status == 200 and tool_shape_ok(resp, rid), (status, resp)
     text = resp["result"]["content"][0]["text"]
     return status, resp, strict_loads(text)
 
@@ -154,7 +178,7 @@ class Sse:
 def smoke():
     c = conn()
     status, data = call(c, "GET", "/healthz", token=None)
-    check("healthz", status == 200 and strict_loads(data)["status"] == "ok", data)
+    check("healthz exact body", status == 200 and strict_loads(data) == {"status": "ok", "service": "mailbox-blood"}, data)
     status, _ = call(c, "POST", "/mcp", {}, token=None)
     check("unauth /mcp 401", status == 401, str(status))
     status, _ = call(c, "GET", "/events", token=None)
@@ -162,12 +186,24 @@ def smoke():
 
     status, resp = rpc(c, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                         "clientInfo": {"name": "smoke", "version": "0"}})
-    check("initialize", status == 200 and resp["result"]["serverInfo"]["name"] == "mailbox-blood")
+    check("initialize exact envelope", status == 200
+          and set(resp) == {"jsonrpc", "id", "result"} and resp["id"] == 1
+          and resp["result"]["protocolVersion"] == "2024-11-05"
+          and isinstance(resp["result"]["capabilities"].get("tools"), dict)
+          and resp["result"]["serverInfo"]["name"] == "mailbox-blood"
+          and isinstance(resp["result"]["serverInfo"]["version"], str))
     status, resp = rpc(c, "ping", rid="ping-1")
-    check("ping id string preserved", resp["id"] == "ping-1" and resp["result"] == {})
+    check("ping id string preserved exact", status == 200
+          and resp == {"jsonrpc": "2.0", "id": "ping-1", "result": {}})
     status, resp = rpc(c, "tools/list")
     names = [t["name"] for t in resp["result"]["tools"]]
-    check("tools/list", names == ["post_message", "read_inbox", "list", "ack_message"], str(names))
+    check("tools/list exact envelope/tool keys", status == 200
+          and set(resp) == {"jsonrpc", "id", "result"} and resp["id"] == 1
+          and set(resp["result"]) == {"tools"}
+          and all(set(t) == {"name", "description", "inputSchema"}
+                  for t in resp["result"]["tools"])
+          and names == ["post_message", "read_inbox", "list", "ack_message"],
+          str(names))
 
     # post -> read -> list, acked=false, then ack -> true everywhere
     _, _, posted = tool(c, "post_message", {"sender": "alice", "recipient": "bob",
@@ -361,8 +397,9 @@ def sse_smoke():
     time.sleep(0.3)
     tool(c, "post_message", {"sender": "alice", "recipient": "bob",
                              "subject": "after-disconnect", "body": "b"})
-    status, _ = call(c, "GET", "/healthz", token=None)
-    check("server ok after sse disconnect + post", status == 200)
+    status, data = call(c, "GET", "/healthz", token=None)
+    check("server ok after sse disconnect + post exact healthz",
+          status == 200 and strict_loads(data) == {"status": "ok", "service": "mailbox-blood"})
     c.close()
 
 
@@ -406,8 +443,9 @@ def bench_one(label, fn, clients, n):
 
 def bench():
     def healthz(c, i):
-        status, _ = call(c, "GET", "/healthz", token=None)
-        assert status == 200
+        status, data = call(c, "GET", "/healthz", token=None)
+        assert status == 200 and strict_loads(data) == {
+            "status": "ok", "service": "mailbox-blood"}
 
     def read(c, i):
         status, _, out = tool(c, "read_inbox", {"recipient": "bob", "limit": 5}, rid=i)

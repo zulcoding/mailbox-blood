@@ -71,7 +71,7 @@ CHECKS = [0]
 # run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
 # exact RESULT line). Update deliberately when adding checks.
 EXPECTED_PROBE_CHECKS = 132
-EXPECTED_TOTAL_CHECKS = 348
+EXPECTED_TOTAL_CHECKS = 351
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -361,21 +361,76 @@ def ping_result_ok(resp, rid):
 
 
 def tool_result_ok(resp, rid=1):
-    """Successful MCP tool call: exact success envelope (no
-    simultaneous error), correlated id, result object with a
-    text content item, and isError exactly False (absent/true
-    both fail: a client honouring tool-error semantics would
-    see failure)."""
+    """Successful MCP tool call with the COMPLETE content shape
+    this server emits: exact success envelope, result with
+    exactly {content, isError}, isError exactly False, content
+    exactly one item with exactly {type: "text", text: str}.
+    An appended null item, an image-typed block carrying the
+    text, or extra result/item members all fail -- validating
+    only item zero accepted malformed store-recovery evidence
+    a real MCP client would reject."""
     if not jsonrpc_result_ok(resp, rid):
         return False
     result = resp.get("result")
-    if not isinstance(result, dict) or result.get("isError") is not False:
+    if not isinstance(result, dict) \
+            or set(result) != {"content", "isError"} \
+            or result.get("isError") is not False:
         return False
     content = result.get("content")
-    return (isinstance(content, list) and len(content) >= 1
+    return (isinstance(content, list) and len(content) == 1
             and isinstance(content[0], dict)
+            and set(content[0]) == {"type", "text"}
             and content[0].get("type") == "text"
             and isinstance(content[0].get("text"), str))
+
+EXPECTED_TOOLS = [
+    {"name": "post_message",
+     "description": "Post a message to a recipient inbox",
+     "inputSchema": {"type": "object",
+                     "properties": {
+                         "sender": {"type": "string"},
+                         "recipient": {"type": "string"},
+                         "subject": {"type": "string"},
+                         "body": {"type": "string"}},
+                     "required": ["sender", "recipient",
+                                  "subject", "body"]}},
+    {"name": "read_inbox",
+     "description": "Read latest messages for a recipient",
+     "inputSchema": {"type": "object",
+                     "properties": {
+                         "recipient": {"type": "string"},
+                         "limit": {"type": "integer"}},
+                     "required": ["recipient"]}},
+    {"name": "list",
+     "description": "List message summaries, optionally by recipient",
+     "inputSchema": {"type": "object",
+                     "properties": {
+                         "recipient": {"type": "string"},
+                         "limit": {"type": "integer"}}}},
+    {"name": "ack_message",
+     "description": "Acknowledge a message by id",
+     "inputSchema": {"type": "object",
+                     "properties": {"id": {"type": "integer"}},
+                     "required": ["id"]}},
+]
+
+
+def tools_list_ok(resp, rid=1):
+    """Exact tools/list success body: success envelope whose
+    result is exactly this server's four tools with their exact
+    descriptions/schemas. A duplicate member decodes to None
+    and fails here, as do extra/missing tools or fields -- a
+    status-only check let a conflicting first ``id`` pass."""
+    return (jsonrpc_result_ok(resp, rid)
+            and resp.get("result") == {"tools": EXPECTED_TOOLS})
+
+
+def tombstone_append_ok(before, after, sid):
+    """DELETE proof: the pre-DELETE sidecar bytes are preserved
+    verbatim and exactly the ``-<sid>`` tombstone line is
+    appended. Removing only the creation record (target then
+    404s as unknown, sibling unaffected) fails this."""
+    return after == before + f"-{sid}\n".encode()
 
 
 def message_record_ok(record, sender, recipient, subject, body):
@@ -625,6 +680,19 @@ def probe(cli, strict=False, history_complete=True):
             b"MCP-Protocol-Version: 2025-06-18",
         ] + extra, ping_body)[0]
 
+    def raw_ping_ok(sid, extra):
+        """Raw ping success is the exact body too (200 + singleton
+        JSON media + exact {} result), never status alone: a
+        duplicate member in the reply decodes to None and fails."""
+        status, headers, data = cli.raw("POST", [
+            auth_line,
+            b"Content-Type: application/json",
+            f"Mcp-Session-Id: {sid}".encode(),
+            b"MCP-Protocol-Version: 2025-06-18",
+        ] + extra, ping_body)
+        return (status == 200 and json_media_ok(headers)
+                and ping_result_ok(decode_json(data), 1))
+
     def initialize_fresh(label, version="2025-06-18", headers=None):
         """Initialize and assert the issued id is well-formed AND
         fresh against every id issued earlier in this run."""
@@ -652,18 +720,28 @@ def probe(cli, strict=False, history_complete=True):
     def fresh_sid(label="DELETE fixture initialize"):
         return initialize_fresh(label)[3]
 
+    def init_result(resp):
+        # Safe against a duplicate-member reply (resp is None):
+        # the exact initialize_fresh check already failed, these
+        # echo checks must fail too, not crash the suite.
+        result = resp.get("result") if isinstance(resp, dict) else None
+        return result if isinstance(result, dict) else {}
+
     # --- initialize negotiation ---
     status, h, resp, sid = initialize_fresh(
         "initialize 2025-06-18", "2025-06-18")
     check(f"[{tag}] initialize 2025-06-18 echoed",
           status == 200
-          and resp["result"]["protocolVersion"] == "2025-06-18",
+          and init_result(resp).get("protocolVersion") == "2025-06-18",
           f"{status} {json.dumps(resp)[:140]}")
     check(f"[{tag}] initialize MCP-Protocol-Version header",
           h.get("mcp-protocol-version") == "2025-06-18", str(h.get("mcp-protocol-version")))
     check(f"[{tag}] initialize capabilities/serverInfo",
-          "tools" in resp["result"]["capabilities"]
-          and resp["result"]["serverInfo"]["name"] == "mailbox-blood")
+          isinstance(init_result(resp).get("capabilities"), dict)
+          and "tools" in init_result(resp)["capabilities"]
+          and isinstance(init_result(resp).get("serverInfo"), dict)
+          and init_result(resp)["serverInfo"].get("name")
+          == "mailbox-blood")
 
     # Browser flow: the initialize response itself (the one issuing
     # the session) must expose both negotiated headers via CORS.
@@ -675,7 +753,7 @@ def probe(cli, strict=False, history_complete=True):
           status == 200
           and valid_sid(hc.get("mcp-session-id", ""))
           and hc.get("mcp-protocol-version") == "2025-06-18"
-          and resp["result"]["protocolVersion"] == "2025-06-18",
+          and init_result(resp).get("protocolVersion") == "2025-06-18",
           f"{status} {hc.get('mcp-session-id')}")
     check(f"[{tag}] CORS initialize expose/allow-origin/Vary",
           hc.get("access-control-allow-origin") == "http://127.0.0.1:9999"
@@ -688,20 +766,20 @@ def probe(cli, strict=False, history_complete=True):
     _, h2, resp, sid26 = initialize_fresh(
         "initialize 2025-03-26", "2025-03-26")
     check(f"[{tag}] initialize 2025-03-26 echoed + own session",
-          resp["result"]["protocolVersion"] == "2025-03-26"
+          init_result(resp).get("protocolVersion") == "2025-03-26"
           and valid_sid(sid26) and sid26 != sid,
-          f"{resp['result']['protocolVersion']} {sid26}")
+          f"{init_result(resp).get('protocolVersion')} {sid26}")
 
     _, _, resp, _legacy_sid = initialize_fresh(
         "initialize 2024-11-05", "2024-11-05")
     check(f"[{tag}] initialize 2024-11-05 legacy echoed",
-          resp["result"]["protocolVersion"] == "2024-11-05")
+          init_result(resp).get("protocolVersion") == "2024-11-05")
 
     status, h3, resp, _negotiated_sid = initialize_fresh(
         "unsupported version initialize", "2099-01-01")
     check(f"[{tag}] unsupported version negotiates to latest supported",
           status == 200
-          and resp["result"]["protocolVersion"] == "2025-06-18"
+          and init_result(resp).get("protocolVersion") == "2025-06-18"
           and valid_sid(h3.get("mcp-session-id", "")),
           f"{status} {json.dumps(resp)[:140]}")
 
@@ -728,12 +806,10 @@ def probe(cli, strict=False, history_complete=True):
           status == 202 and data == "", f"{status} {data[:40]!r}")
     status, h_list, resp = cli.rpc("tools/list",
                                    headers=session_headers(sid))
-    names = [t["name"] for t in resp["result"]["tools"]]
-    check(f"[{tag}] tools/list with session + protocol header",
+    check(f"[{tag}] tools/list with session + protocol header: "
+          "exact tools body",
           status == 200 and json_media_ok(h_list)
-          and jsonrpc_result_ok(resp, 1)
-          and names == ["post_message", "read_inbox",
-                        "list", "ack_message"], str(names))
+          and tools_list_ok(resp, 1), json.dumps(resp)[:160])
     # Unique per-run marker: a stale message from an earlier run
     # against the same dummy (URL mode especially) can never
     # satisfy this run's confirmation.
@@ -804,9 +880,10 @@ def probe(cli, strict=False, history_complete=True):
         check(f"[{tag}] missing session 400 (strict)",
               status == 400, str(status))
     else:
-        check(f"[{tag}] missing session allowed (legacy stateless)",
+        check(f"[{tag}] missing session allowed (legacy stateless): "
+              "exact tools body",
               status == 200 and json_media_ok(h_missing)
-              and jsonrpc_result_ok(resp, 1), str(status))
+              and tools_list_ok(resp, 1), str(status))
 
     # --- MCP-Protocol-Version header ---
     status, _, _ = cli.rpc("tools/list", headers={
@@ -816,10 +893,12 @@ def probe(cli, strict=False, history_complete=True):
         "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-03-26"})
     check(f"[{tag}] protocol header != negotiated session version 400",
           status == 400, str(status))
-    status, _, resp = cli.rpc("tools/list",
-                              headers={"Mcp-Session-Id": sid})
-    check(f"[{tag}] absent protocol header allowed (assume 2025-03-26)",
-          status == 200, str(status))
+    status, h_absent, resp = cli.rpc("tools/list",
+                                     headers={"Mcp-Session-Id": sid})
+    check(f"[{tag}] absent protocol header allowed (assume "
+          "2025-03-26): exact tools body",
+          status == 200 and json_media_ok(h_absent)
+          and tools_list_ok(resp, 1), str(status))
     # Live-id initialize is NOT exempt from the mismatch check:
     # same headers that 400 on tools/list must 400 here, issuing
     # nothing; a matching header still re-issues fresh.
@@ -830,10 +909,12 @@ def probe(cli, strict=False, history_complete=True):
           status == 400 and no_issuance_ok(hm), str(status))
     initialize_fresh("initialize live id + matching protocol header",
                      "2025-06-18", headers=session_headers(sid))
-    status, _, resp = cli.rpc("tools/list",
-                              headers=session_headers(sid26, "2025-03-26"))
-    check(f"[{tag}] 2025-03-26 session + matching header ok",
-          status == 200, str(status))
+    status, h26, resp = cli.rpc(
+        "tools/list", headers=session_headers(sid26, "2025-03-26"))
+    check(f"[{tag}] 2025-03-26 session + matching header ok: "
+          "exact tools body",
+          status == 200 and json_media_ok(h26)
+          and tools_list_ok(resp, 1), str(status))
 
     # --- Accept / Content-Type ---
     status, _, _ = cli.call("POST", body={"jsonrpc": "2.0", "id": 1,
@@ -860,12 +941,13 @@ def probe(cli, strict=False, history_complete=True):
                                      "Accept": "application/*;q=0, */*;q=1"})
     check(f"[{tag}] Accept type/* q=0 beats */* q=1 406",
           status == 406, str(status))
-    status, _, _ = cli.call("POST", body={"jsonrpc": "2.0", "id": 1,
-                                          "method": "ping"},
-                            headers={**session_headers(sid),
-                                     "Accept": "application/json;q=0.5, */*;q=0"})
-    check(f"[{tag}] Accept exact q=0.5 beats */* q=0 200",
-          status == 200, str(status))
+    status, h_acc, data = cli.call(
+        "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={**session_headers(sid),
+                 "Accept": "application/json;q=0.5, */*;q=0"})
+    check(f"[{tag}] Accept exact q=0.5 beats */* q=0 200 exact ping",
+          status == 200 and json_media_ok(h_acc)
+          and ping_result_ok(decode_json(data), 1), str(status))
     status, _, _ = cli.call("POST", body={"jsonrpc": "2.0", "id": 1,
                                           "method": "ping"},
                             headers={**session_headers(sid),
@@ -930,15 +1012,22 @@ def probe(cli, strict=False, history_complete=True):
              "empty list element ignored"),
             ("*/json, */*;q=1", 406, "malformed media range"),
     ):
-        status, _, _ = cli.call(
+        status, h_acc, data = cli.call(
             "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
             headers={**session_headers(sid), "Accept": accept})
-        check(f"[{tag}] Accept {label} {want}", status == want,
+        # Every successful JSON body is asserted exactly, so a
+        # duplicate member in a 200 reply fails, not just the
+        # negotiated tools/list paths.
+        ok = (status == want and (want != 200 or (
+            json_media_ok(h_acc)
+            and ping_result_ok(decode_json(data), 1))))
+        check(f"[{tag}] Accept {label} {want}", ok,
               f"{status} {accept}")
     # Repeated Accept fields combine into one list.
-    check(f"[{tag}] repeated Accept fields combine (SSE + JSON) 200",
-          raw_ping(sid, [b"Accept: text/event-stream",
-                         b"Accept: application/json"]) == 200)
+    check(f"[{tag}] repeated Accept fields combine (SSE + JSON) "
+          "200 exact ping",
+          raw_ping_ok(sid, [b"Accept: text/event-stream",
+                            b"Accept: application/json"]))
     check(f"[{tag}] repeated Accept exact q=0 + wildcard q=1 406",
           raw_ping(sid, [b"Accept: application/json;q=0",
                          b"Accept: */*;q=1"]) == 406)
@@ -952,19 +1041,23 @@ def probe(cli, strict=False, history_complete=True):
           raw_ping(sid, [b"Accept: application/json\xff"]) == 406)
     check(f"[{tag}] empty Accept present 406",
           raw_ping(sid, [b"Accept:"]) == 406)
-    status, _, _ = cli.call("POST", body={"jsonrpc": "2.0", "id": 1,
-                                          "method": "ping"},
-                            headers={**session_headers(sid),
-                                     "Accept": None})
-    check(f"[{tag}] absent Accept allowed (legacy)", status == 200, str(status))
+    status, h_acc, data = cli.call(
+        "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={**session_headers(sid), "Accept": None})
+    check(f"[{tag}] absent Accept allowed (legacy) exact ping",
+          status == 200 and json_media_ok(h_acc)
+          and ping_result_ok(decode_json(data), 1), str(status))
     status, _, _ = cli.call("POST", raw_body='{"jsonrpc":"2.0","id":1,"method":"ping"}',
                             headers={**session_headers(sid),
                                      "Content-Type": "text/plain"})
     check(f"[{tag}] Content-Type text/plain 415", status == 415, str(status))
-    status, _, _ = cli.call("POST", raw_body='{"jsonrpc":"2.0","id":1,"method":"ping"}',
-                            headers={**session_headers(sid),
-                                     "Content-Type": "application/json; charset=utf-8"})
-    check(f"[{tag}] Content-Type with charset ok", status == 200, str(status))
+    status, h_ct2, data = cli.call(
+        "POST", raw_body='{"jsonrpc":"2.0","id":1,"method":"ping"}',
+        headers={**session_headers(sid),
+                 "Content-Type": "application/json; charset=utf-8"})
+    check(f"[{tag}] Content-Type with charset ok exact ping",
+          status == 200 and json_media_ok(h_ct2)
+          and ping_result_ok(decode_json(data), 1), str(status))
     # Singleton Content-Type is ONE complete media type: an
     # unquoted list separator or malformed parameter is 415
     # (never "first segment wins"), a quoted comma is data.
@@ -987,13 +1080,16 @@ def probe(cli, strict=False, history_complete=True):
              "case-insensitive media/parameter"),
             ("application/json;\tcharset=utf-8", 200,
              "tab OWS before parameter")):
-        status, _, _ = cli.call(
+        status, h_ct2, data = cli.call(
             "POST",
             raw_body='{"jsonrpc":"2.0","id":1,"method":"ping"}',
             headers={**session_headers(sid),
                      "Content-Type": ct_value})
-        check(f"[{tag}] Content-Type {label} {want}",
-              status == want, f"{status} {ct_value}")
+        ok = (status == want and (want != 200 or (
+            json_media_ok(h_ct2)
+            and ping_result_ok(decode_json(data), 1))))
+        check(f"[{tag}] Content-Type {label} {want}", ok,
+              f"{status} {ct_value}")
     # Malformed singleton on initialize: 415, nothing issued
     # (session-file non-append is asserted in regression/store
     # sections where the file is known).
@@ -1018,10 +1114,12 @@ def probe(cli, strict=False, history_complete=True):
           ], ping_body)[0] == 415)
 
     # --- Origin ---
-    status, h6, _ = cli.rpc("tools/list", headers={
+    status, h6, resp = cli.rpc("tools/list", headers={
         **session_headers(sid), "Origin": "http://127.0.0.1:9999"})
-    check(f"[{tag}] loopback Origin allowed + CORS echo/expose",
-          status == 200
+    check(f"[{tag}] loopback Origin allowed + CORS echo/expose "
+          "+ exact tools body",
+          status == 200 and json_media_ok(h6)
+          and tools_list_ok(resp, 1)
           and h6.get("access-control-allow-origin") == "http://127.0.0.1:9999"
           and header_tokens(h6, "access-control-expose-headers")
           == {"mcp-session-id", "mcp-protocol-version"}
@@ -1209,9 +1307,11 @@ def probe(cli, strict=False, history_complete=True):
     check(f"[{tag}] DELETE without session id 400", status == 400, str(status))
     # other session unaffected; terminated id on initialize is 404
     # (lifecycle), then re-initialize WITHOUT the id issues fresh.
-    status, _, resp = cli.rpc("tools/list",
-                              headers=session_headers(sid26, "2025-03-26"))
-    check(f"[{tag}] other session survives DELETE", status == 200, str(status))
+    status, h_surv, resp = cli.rpc(
+        "tools/list", headers=session_headers(sid26, "2025-03-26"))
+    check(f"[{tag}] other session survives DELETE: exact tools body",
+          status == 200 and json_media_ok(h_surv)
+          and tools_list_ok(resp, 1), str(status))
     status, h10, resp = cli.initialize(
         "2025-06-18", headers={"Mcp-Session-Id": sid})
     check(f"[{tag}] initialize with terminated session id 404, none issued",
@@ -1455,8 +1555,8 @@ class Spawned:
                 health = decode_json(body) or {}
             except ValueError:
                 health = {}
-            if status != 200 or health.get("service") != "mailbox-blood" \
-                    or health.get("status") != "ok":
+            if status != 200 or health != {"status": "ok",
+                                           "service": "mailbox-blood"}:
                 raise _ProtocolSpawn(
                     f"unexpected /healthz {status} {body[:80]}")
             break
@@ -1794,9 +1894,9 @@ def persistence_probe(binary):
               f"dup={srv.issued_duplicates}")
         status, h, resp = cli.rpc("tools/list",
                                   headers=session_headers(sid))
-        check("[restart] session survives restart",
+        check("[restart] session survives restart: exact tools body",
               status == 200 and json_media_ok(h)
-              and jsonrpc_result_ok(resp, 1), str(status))
+              and tools_list_ok(resp, 1), str(status))
         status, h_read, resp = cli.rpc("tools/call", {
             "name": "read_inbox",
             "arguments": {"recipient": "bob", "limit": 10}},
@@ -1821,11 +1921,23 @@ def persistence_probe(binary):
                                     subject, body_text)
               and in_bob[0]["id"] == posted["id"],
               json.dumps(inbox)[:160])
+        with open(srv.data + ".sessions", "rb") as f:
+            history_pre_delete = f.read()
         status, _, _ = cli.call("DELETE", headers={
             **session_headers(sid), "Accept": "application/json"})
-        check("[restart] DELETE after restart 204", status == 204, str(status))
         with open(srv.data + ".sessions", "rb") as f:
             history_before_second = f.read()
+        # Tombstone proof, not just 204: pre-DELETE bytes preserved
+        # verbatim + exactly "-<sid>" appended. A DELETE that only
+        # removed the creation record would still 404 the target
+        # and pass the sibling/prefix checks below.
+        check("[restart] DELETE after restart 204 + tombstone "
+              "appended to preserved pre-DELETE bytes",
+              status == 204
+              and tombstone_append_ok(history_pre_delete,
+                                      history_before_second, sid),
+              f"{status} {len(history_pre_delete)}->"
+              f"{len(history_before_second)}")
         srv.restart()
         cli = Client(srv.port, srv.token, issued=issued)
         with open(srv.data + ".sessions", "rb") as f:
@@ -2559,6 +2671,48 @@ def harness_probe():
                                   "result": {}})
           and not tool_result_ok(dict(
               _tool_ok, error={"code": -32603, "message": "x"})))
+    _tools_ok = {"jsonrpc": "2.0", "id": 1,
+                 "result": {"tools": EXPECTED_TOOLS}}
+    check("[harness] tools/list exact body rejects duplicate id, "
+          "extra tool, altered schema",
+          tools_list_ok(_tools_ok, 1)
+          and not tools_list_ok(decode_json(
+              '{"jsonrpc":"2.0","id":9,"id":1,"result":{"tools":[]}}'), 1)
+          and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
+              "tools": EXPECTED_TOOLS + [EXPECTED_TOOLS[0]]}}, 1)
+          and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
+              "tools": [dict(EXPECTED_TOOLS[0], description="x")]
+              + EXPECTED_TOOLS[1:]}}, 1)
+          and not tools_list_ok({"jsonrpc": "2.0", "id": 1,
+                                 "result": {}}, 1))
+    check("[harness] tool content exact shape rejects null item, "
+          "image type, extra members",
+          tool_result_ok(_tool_ok)
+          and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+              "isError": False,
+              "content": [{"type": "text", "text": "{}"}, None]}})
+          and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+              "isError": False,
+              "content": [{"type": "image", "text": "{}"}]}})
+          and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+              "isError": False, "extra": 1,
+              "content": [{"type": "text", "text": "{}"}]}})
+          and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+              "isError": False,
+              "content": [{"type": "text", "text": "{}",
+                           "extra": 1}]}}))
+    _pre = b"+mb-" + b"a" * 32 + b" 2025-06-18\n"
+    _sid_h = "mb-" + "a" * 32
+    check("[harness] tombstone append rejects creation-removal, "
+          "missing/extra bytes",
+          tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(),
+                              _sid_h)
+          and not tombstone_append_ok(_pre, b"", _sid_h)
+          and not tombstone_append_ok(_pre, _pre, _sid_h)
+          and not tombstone_append_ok(
+              _pre, _pre + f"-{_sid_h}\n".encode() + b"x", _sid_h)
+          and not tombstone_append_ok(
+              _pre, _pre + b"-mb-" + b"b" * 32 + b"\n", _sid_h))
     # Envelope mutations: result+error together, success envelope
     # where an error is required, float id, wrong media, and a
     # success initialize missing capabilities/serverInfo must

@@ -111,7 +111,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 127
+EXPECTED_CHECKS = 130
 
 
 def free_port():
@@ -428,6 +428,79 @@ def ping_result_ok(resp, rid):
             and resp["result"] == {})
 
 
+def tool_result_ok(resp, rid=1):
+    """Successful MCP tool call with the COMPLETE content shape
+    this server emits: exact success envelope, result with
+    exactly {content, isError}, isError exactly False, content
+    exactly one item with exactly {type: "text", text: str}.
+    An appended null item, an image-typed block carrying the
+    text, or extra result/item members all fail -- validating
+    only item zero accepted malformed store-recovery evidence
+    a real MCP client would reject."""
+    if not jsonrpc_result_ok(resp, rid):
+        return False
+    result = resp.get("result")
+    if not isinstance(result, dict) \
+            or set(result) != {"content", "isError"} \
+            or result.get("isError") is not False:
+        return False
+    content = result.get("content")
+    return (isinstance(content, list) and len(content) == 1
+            and isinstance(content[0], dict)
+            and set(content[0]) == {"type", "text"}
+            and content[0].get("type") == "text"
+            and isinstance(content[0].get("text"), str))
+
+EXPECTED_TOOLS = [
+    {"name": "post_message",
+     "description": "Post a message to a recipient inbox",
+     "inputSchema": {"type": "object",
+                     "properties": {
+                         "sender": {"type": "string"},
+                         "recipient": {"type": "string"},
+                         "subject": {"type": "string"},
+                         "body": {"type": "string"}},
+                     "required": ["sender", "recipient",
+                                  "subject", "body"]}},
+    {"name": "read_inbox",
+     "description": "Read latest messages for a recipient",
+     "inputSchema": {"type": "object",
+                     "properties": {
+                         "recipient": {"type": "string"},
+                         "limit": {"type": "integer"}},
+                     "required": ["recipient"]}},
+    {"name": "list",
+     "description": "List message summaries, optionally by recipient",
+     "inputSchema": {"type": "object",
+                     "properties": {
+                         "recipient": {"type": "string"},
+                         "limit": {"type": "integer"}}}},
+    {"name": "ack_message",
+     "description": "Acknowledge a message by id",
+     "inputSchema": {"type": "object",
+                     "properties": {"id": {"type": "integer"}},
+                     "required": ["id"]}},
+]
+
+
+def tools_list_ok(resp, rid=1):
+    """Exact tools/list success body: success envelope whose
+    result is exactly this server's four tools with their exact
+    descriptions/schemas. A duplicate member decodes to None
+    and fails here, as do extra/missing tools or fields -- a
+    status-only check let a conflicting first ``id`` pass."""
+    return (jsonrpc_result_ok(resp, rid)
+            and resp.get("result") == {"tools": EXPECTED_TOOLS})
+
+
+def tombstone_append_ok(before, after, sid):
+    """DELETE proof: the pre-DELETE sidecar bytes are preserved
+    verbatim and exactly the ``-<sid>`` tombstone line is
+    appended. Removing only the creation record (target then
+    404s as unknown, sibling unaffected) fails this."""
+    return after == before + f"-{sid}\n".encode()
+
+
 def ping_usable(srv, sid, version="2025-06-18", rid=9):
     """Returned id actually works: ping under it with the
     negotiated version, exact {} result, JSON media. Unissued/
@@ -658,8 +731,8 @@ class Server:
                 time.sleep(0.05)
                 continue
             health = decode_json(body) or {}
-            if status != 200 or health.get("service") != "mailbox-blood" \
-                    or health.get("status") != "ok":
+            if status != 200 or health != {"status": "ok",
+                                           "service": "mailbox-blood"}:
                 raise RuntimeError(
                     f"unexpected /healthz {status} {body[:80]}")
             listeners = _listener_inodes(self.port)
@@ -737,8 +810,9 @@ class Server:
             return resp, None
         # A tool failure (isError true/absent) must never read as
         # a successful payload here.
-        assert jsonrpc_result_ok(resp, 1), resp
-        assert resp.get("result", {}).get("isError") is False, resp
+        # Complete content shape, not item zero alone: an appended
+        # null item or image-typed block must not confirm recovery.
+        assert tool_result_ok(resp, 1), resp
         payload = tool_text_json(resp)
         assert isinstance(payload, dict), resp
         return resp, payload
@@ -1078,11 +1152,24 @@ def raw_ping(extra):
         f"Mcp-Session-Id: {sid}".encode(),
         b"MCP-Protocol-Version: 2025-06-18",
     ] + extra, ping_raw)[0]
+
+def raw_ping_ok(extra):
+    """Raw ping success exact body (duplicate member -> None ->
+    fail), never status alone."""
+    status, data = srv.raw("POST", [
+        f"Authorization: Bearer {srv.token}".encode(),
+        b"Content-Type: application/json",
+        f"Mcp-Session-Id: {sid}".encode(),
+        b"MCP-Protocol-Version: 2025-06-18",
+    ] + extra, ping_raw)
+    return status == 200 and ping_result_ok(decode_json(data), 1)
 check("pr2 empty Origin 403 despite blank allowlist entries",
       raw_ping([b"Accept: application/json", b"Origin:"]) == 403)
-status, _ = srv.call("POST", "/mcp", ping, headers={
+status, h, data = srv.call_h("POST", "/mcp", ping, headers={
     **sh, "Origin": "https://allowed.example.com"})
-check("pr2 allowlisted Origin still allowed", status == 200, str(status))
+check("pr2 allowlisted Origin still allowed exact ping",
+      status == 200 and json_media_ok(h)
+      and ping_result_ok(decode_json(data), 1), str(status))
 status, _ = srv.call("POST", "/mcp", ping, headers={
     **sh, "Origin": "https://evil.example.com"})
 check("pr2 foreign Origin 403 with allowlist set", status == 403, str(status))
@@ -1092,9 +1179,9 @@ for accept in ("application/json;q=0, */*;q=1",
                          headers={**sh, "Accept": accept})
     check(f"pr2 Accept exact q=0 beats wildcard ({accept}) 406",
           status == 406, str(status))
-check("pr2 repeated Accept fields combine 200",
-      raw_ping([b"Accept: text/event-stream",
-                b"Accept: application/json"]) == 200)
+check("pr2 repeated Accept fields combine 200 exact ping",
+      raw_ping_ok([b"Accept: text/event-stream",
+                   b"Accept: application/json"]))
 check("pr2 repeated Accept exact q=0 + wildcard q=1 406",
       raw_ping([b"Accept: application/json;q=0",
                 b"Accept: */*;q=1"]) == 406)
@@ -1120,9 +1207,12 @@ for accept, want, label in (
         ("application/json; q = 0.5", 406,
          "whitespace around = malformed"),
 ):
-    status, _ = srv.call("POST", "/mcp", ping,
-                         headers={**sh, "Accept": accept})
-    check(f"pr2-r2 Accept {label} {want}", status == want,
+    status, h, data = srv.call_h("POST", "/mcp", ping,
+                                 headers={**sh, "Accept": accept})
+    ok = (status == want and (want != 200 or (
+        json_media_ok(h)
+        and ping_result_ok(decode_json(data), 1))))
+    check(f"pr2-r2 Accept {label} {want}", ok,
           f"{status} {accept}")
 check("pr2 duplicate Origin allowed+foreign 403",
       raw_ping([b"Accept: application/json",
@@ -1166,17 +1256,31 @@ for label, headers in (("JSON-only", {**sh, "Accept": "application/json"}),
 psid = init12()
 sibling12 = init12()
 srv.restart()
-status, _ = srv.call("POST", "/mcp",
-                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-                     headers={"Mcp-Session-Id": psid,
-                              "MCP-Protocol-Version": "2025-06-18"})
-check("pr2 session survives restart", status == 200, str(status))
+status, h, data = srv.call_h(
+    "POST", "/mcp",
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    headers={"Mcp-Session-Id": psid,
+             "MCP-Protocol-Version": "2025-06-18"})
+check("pr2 session survives restart: exact tools body",
+      status == 200 and json_media_ok(h)
+      and tools_list_ok(decode_json(data), 2), str(status))
+with open(path + ".sessions", "rb") as f:
+    history12_pre_delete = f.read()
 status, _ = srv.call("DELETE", "/mcp", headers={
     "Mcp-Session-Id": psid, "MCP-Protocol-Version": "2025-06-18",
     "Accept": "application/json"})
-check("pr2 DELETE after restart 204", status == 204, str(status))
 with open(path + ".sessions", "rb") as f:
     history12_before = f.read()
+# Tombstone proof: pre-DELETE bytes preserved + exactly
+# "-<psid>" appended; creation-removal-only DELETE fails here
+# even though the target would still 404 as unknown.
+check("pr2 DELETE after restart 204 + tombstone appended to "
+      "preserved pre-DELETE bytes",
+      status == 204
+      and tombstone_append_ok(history12_pre_delete,
+                              history12_before, psid),
+      f"{status} {len(history12_pre_delete)}->"
+      f"{len(history12_before)}")
 srv.restart()
 with open(path + ".sessions", "rb") as f:
     history12_after = f.read()
@@ -1355,6 +1459,51 @@ check("harness duplicate JSON members rejected at decode "
            "text": '{"count":9,"count":0}'}]}}) is None
       and decode_json('{"id":1,"result":{}}')
       == {"id": 1, "result": {}})
+_tools_ok = {"jsonrpc": "2.0", "id": 1,
+             "result": {"tools": EXPECTED_TOOLS}}
+check("harness tools/list exact body rejects duplicate id, "
+      "extra tool, altered schema",
+      tools_list_ok(_tools_ok, 1)
+      and not tools_list_ok(decode_json(
+          '{"jsonrpc":"2.0","id":9,"id":1,"result":{"tools":[]}}'), 1)
+      and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
+          "tools": EXPECTED_TOOLS + [EXPECTED_TOOLS[0]]}}, 1)
+      and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
+          "tools": [dict(EXPECTED_TOOLS[0], description="x")]
+          + EXPECTED_TOOLS[1:]}}, 1)
+      and not tools_list_ok({"jsonrpc": "2.0", "id": 1,
+                             "result": {}}, 1))
+_tool_ok = {"jsonrpc": "2.0", "id": 1, "result": {
+    "isError": False,
+    "content": [{"type": "text", "text": "{}"}]}}
+check("harness tool content exact shape rejects null item, "
+      "image type, extra members",
+      tool_result_ok(_tool_ok)
+      and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+          "isError": False,
+          "content": [{"type": "text", "text": "{}"}, None]}})
+      and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+          "isError": False,
+          "content": [{"type": "image", "text": "{}"}]}})
+      and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+          "isError": False, "extra": 1,
+          "content": [{"type": "text", "text": "{}"}]}})
+      and not tool_result_ok({"jsonrpc": "2.0", "id": 1, "result": {
+          "isError": False,
+          "content": [{"type": "text", "text": "{}",
+                       "extra": 1}]}}))
+_pre = b"+mb-" + b"a" * 32 + b" 2025-06-18\n"
+_sid_h = "mb-" + "a" * 32
+check("harness tombstone append rejects creation-removal, "
+      "missing/extra bytes",
+      tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(),
+                          _sid_h)
+      and not tombstone_append_ok(_pre, b"", _sid_h)
+      and not tombstone_append_ok(_pre, _pre, _sid_h)
+      and not tombstone_append_ok(
+          _pre, _pre + f"-{_sid_h}\n".encode() + b"x", _sid_h)
+      and not tombstone_append_ok(
+          _pre, _pre + b"-mb-" + b"b" * 32 + b"\n", _sid_h))
 
 # Exception inside a Server lifetime: child killed, files removed.
 orphan_path = with_data("")
@@ -1716,7 +1865,10 @@ with Server(path) as srv:
         {"jsonrpc": "2.0", "id": 2, "method": "ping"},
         headers={"Mcp-Session-Id": _dead16,
                  "MCP-Protocol-Version": "2025-06-18"})
-    status_h, _ = srv.call("GET", "/healthz", token=None)
+    status_h, _health_h, _health_body = srv.call_h(
+        "GET", "/healthz", token=None)
+    _health_ok = (decode_json(_health_body)
+                  == {"status": "ok", "service": "mailbox-blood"})
     status_i, h_i, data_i = srv.call_h("POST", "/mcp", {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18",
@@ -1733,7 +1885,8 @@ with Server(path) as srv:
     check("pr2-r6 terminated reuse 404 + healthz 200 + fresh "
           "initialize exact vs entire seeded history + usable, "
           "all near-linear (<2s)",
-          status_d == 404 and status_h == 200 and _rest_s < 2.0
+          status_d == 404 and status_h == 200 and _health_ok
+          and _rest_s < 2.0
           and initialize_reply_ok(status_i, h_i, data_i, 1,
                                   "2025-06-18", _seeded16)
           and _usable16,

@@ -207,14 +207,14 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **348 checks** at this head (132 default + 132
-strict + 16 harness self-tests + 8 occupied-port identity + 10
+Binary mode is **351 checks** at this head (132 default + 132
+strict + 19 harness self-tests + 8 occupied-port identity + 10
 restart persistence + 22 session-store
 failure/corruption/inconsistent-history/batch + 3 opaque-Origin
 allowlist-override + 24
 URL-mode validation/token/replacement + 1 assertion floor; the
 probe prints its own exact count,
-`RESULT ALL PASS (348 checks)`, and literal floor constants
+`RESULT ALL PASS (351 checks)`, and literal floor constants
 (`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
 the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any
@@ -270,13 +270,24 @@ error code, no `result`, no issuance; transport refusals
 separate), always on the current response body. All response
 JSON is decoded rejecting duplicate members at any nesting
 (envelopes, nested error/result, tool-result text, ghost
-inbox), and media-type parsing on server and validators
+inbox), and every successful JSON body is asserted exactly —
+the exact tools/list body (negotiated, surviving-session, and
+first-restart paths included), exact ping/healthz bodies, and
+the complete tool content shape (exactly one text item;
+an appended null item, an image-typed block, or extra
+result/item members fail store-recovery evidence) — so a
+conflicting first duplicate member cannot pass a status-only
+check anywhere; harness mutation self-tests pin all three
+validators. Media-type parsing on server and validators
 treats only SP/HTAB as HTTP OWS — an NBSP before a parameter
 is malformed (415 request / rejected response), tokens are
 validated before ASCII case folding. Restart persistence
-carries a live sibling across the second restart and compares
-the session sidecar prefix, so tombstone persistence cannot
-be confused with complete history loss.
+proves DELETE itself wrote the tombstone (pre-DELETE sidecar
+bytes preserved verbatim plus exactly `-<sid>` appended;
+removing only the creation record fails), carries a live
+sibling across the second restart, and compares the session
+sidecar prefix, so tombstone persistence cannot be confused
+with complete history loss.
 Startup distinguishes retryable listener-acquisition failure
 (before ownership, nothing sent) from protocol failure after
 ownership (healthz/identity initialize/session recording),
