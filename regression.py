@@ -2155,7 +2155,16 @@ check("bsqlite concurrent posts: 50 unique ids, count exact",
       f"errors={_errors[:2]} ids={len(_ids)}/{len(set(_ids))} "
       f"count={inbox['count']}")
 _, ack_again = srv.tool("ack_message", {"id": p1["id"]})
-resp, ack_unknown = srv.tool("ack_message", {"id": 999999})
+# tool() asserts isError is exactly false, so the unknown-id
+# isError payload is read via a raw call instead.
+_status, _raw = srv.call("POST", "/mcp", {
+    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    "params": {"name": "ack_message", "arguments": {"id": 999999}}})
+_unknown_resp = decode_json(_raw)
+ack_unknown = decode_json(
+    _unknown_resp["result"]["content"][0]["text"]) \
+    if _status == 200 and _unknown_resp["result"]["isError"] is True \
+    else None
 check("bsqlite ack idempotent already:true, unknown isError",
       ack_again == {"id": p1["id"], "acked": True, "already": True}
       and ack_unknown == {"error": "message not found",
