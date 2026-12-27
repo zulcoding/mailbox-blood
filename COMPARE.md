@@ -9,7 +9,7 @@ dummy data/tokens, and the containers were removed afterwards.
 | | Blood | Ours |
 |---|---|---|
 | Repo / commit | `zulcoding/mailbox-blood` `feat/json-sse-live` `b5d57ff` | `zulcoding/mailbox` main `26cb30db` (merge PR #32) |
-| Stack | Blood 0.0.24 (`#65b46083`), `pkg/http` Exchange + SseHub, hand-rolled JSON-RPC 2.0, append-only JSONL | Python 3.12 + FastMCP streamable HTTP + SQLite WAL (official `server/Dockerfile`) |
+| Stack | Blood 0.0.24 (`#65b46083`), `pkg/http` Exchange + SseHub, hand-rolled JSON-RPC 2.0, pkg/bsqlite WAL (JSONL import-only) | Python 3.12 + FastMCP streamable HTTP + SQLite WAL (official `server/Dockerfile`) |
 | Auth in fixture | one dummy Bearer token | scoped dummy principals alice/bob, Bearer, `send_to` allowlist |
 | Session | stateless JSON-RPC per request | stateful MCP session, initialized once per connection and reused |
 | Fixture | 1000 seeded messages to bob, body 64 B | same seed via `post_message` API |
@@ -31,7 +31,7 @@ main has no landing page/icon/PWA. File attachments are in main (PR #7).
 | RSS idle / after bench | **2.2 / 4.0 MiB** | 50.6 / 60.6 MB | | |
 | startup → ready | **~29 ms** (process spawn → healthz) | 1.37 s (container start → ready; restart 1.83 s) | | |
 | restart persistence | PASS (acked msg readable) | PASS (4020 msgs before/after) | | |
-| storage | JSONL, O(file) scan per read/post | SQLite WAL indexed; 6.19 MB @4020 msgs incl. uncheckpointed WAL | | |
+| storage | bsqlite WAL, indexed recipient/id, bound statements, transactional ids (BENCH.md) | SQLite WAL indexed; 6.19 MB @4020 msgs incl. uncheckpointed WAL | | |
 
 Caveats: same-box loadgen on a shared host (loadavg ~0.1–2.1 during runs),
 so treat ratios as directional, not absolute. Both SSE timers start
@@ -75,7 +75,8 @@ agents. Neither side scales throughput at c10 today.
 ## What Blood still needs to replace the live mailbox (priority order)
 
 1. Per-principal auth + `send_to` allowlist + sender enforcement.
-2. Indexed storage (`pkg/bsqlite` untried; JSONL O(file) loses at tens of
+2. Indexed storage landed via `pkg/bsqlite` (see BENCH.md); next is
+   persistent-connection admission cost (JSONL O(file) lost at tens of
    thousands of messages).
 3. `command_id` dedupe, `get_message`, threading, ack batch/status.
 4. Real-client MCP transport/session compatibility (Dot/Gemini connectors).

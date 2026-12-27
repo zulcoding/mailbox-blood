@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (132 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
+`regression.py` (141 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -47,10 +47,9 @@ JSON-RPC 2.0 semantics:
 - `-32601` method not found (only when the request has an id)
 - `-32602` invalid params (params/arguments not an object, missing/unknown
   tool, missing/wrong-typed required fields, negative/non-integer limit)
-- `-32603` internal error (storage read or write failure; appends fail
-  closed on any torn/corrupt tail; reads fail closed only when the file
-  is unreadable, e.g. torn mid-UTF-8 — an ASCII-torn final record still
-  reads back the intact records)
+- `-32603` internal error (storage read, write, or JSONL-import
+  failure; a corrupt database or torn/invalid import file fails
+  closed — never reads back as an empty mailbox)
 - Batch arrays: response array in request order; notifications inside a
   batch get no response entry; an all-notification batch is `202` no body.
   On session-store failure a batch still gets a response array with one
@@ -112,17 +111,33 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
 - 401 carries `WWW-Authenticate: Bearer`; no OAuth yet. Sessions
   are file-backed (`<data>.sessions`), survive restart, no expiry
 
-Storage: append-only JSONL file (`MAILBOX_BLOOD_DATA`, default
-`mailbox.jsonl`), re-read on every request, so restart persistence is free.
-Ack appends a `{"ack":<id>}` record; read/list merge it into `acked`.
-Records are classified by parsing (whitespace variants like
-`{"ack" : 1}` count); ids allocate as `max(validated message/ack id)+1`,
-so an acked id is never reused. A torn/invalid final line rejects the
-append with `-32603` instead of gluing a new record onto it; a valid
-final record missing its newline is repaired with a separator. Reads
-distinguish tear kinds: an ASCII-torn final record is skipped and the
-intact records still read normally, while a tear mid-UTF-8 makes the
-whole file unreadable, so reads and posts both fail `-32603`.
+Storage: `pkg/bsqlite` (pure-Blood SQLite) in WAL mode with
+`synchronous=FULL`. `MAILBOX_BLOOD_DATA` is the database path
+(default `mailbox.db`; a missing database reads as an empty mailbox
+and is created on first write; missing parent directories are
+created). Schema: `messages(id, sender, recipient, subject, body,
+acked)`, `acks(id)` (ack records, including ack-before-message),
+`meta(key, value)` (transactional `next_id` counter + import
+marker); indexes on `(recipient, id)` and `(recipient, acked, id)`.
+All statements are prepared with bound parameters; post/ack run in
+`BEGIN IMMEDIATE` transactions and id allocation happens inside the
+post transaction, so concurrent posters never share an id and an
+acked id is never reused. Each tool call opens its own connection
+(read-only for read/list), preserving re-read-per-request semantics:
+external corruption fails closed with `-32603`, restoring the file
+recovers. Sessions stay in the append-only `<data>.sessions` sidecar.
+
+Legacy JSONL is import-only: set `MAILBOX_BLOOD_IMPORT_JSONL` to the
+old file and it is imported once into a fresh database on first
+storage access — ids and `acked` preserved, `{"ack" : 1}` spacing
+and outer-whitespace records accepted, ack-only records push the id
+counter past them. The import is one transaction: any torn/invalid
+line, duplicate message id, or a non-empty target without an import
+marker fails the whole import with `-32603` ("storage import
+failed") and leaves no partial rows; fixing the file and retrying
+recovers. After a successful import the marker makes re-runs with
+the same path a no-op across restarts; pointing the env at a
+different file afterwards fails instead of merging silently.
 Port via `MAILBOX_BLOOD_PORT` (default 18110).
 
 ## Build (verified Oracle arm64, Ubuntu 24.04 container, clang 18)
@@ -132,7 +147,8 @@ blood pkg lock        # needs git on PATH
 blood check           # ok
 blood build --release --opt 3 -o mailbox-blood
 python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl   # 1000 msgs to bob
-MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
+MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.db \
+  MAILBOX_BLOOD_IMPORT_JSONL=/tmp/mb-fixture.jsonl \
   MAILBOX_BLOOD_HEARTBEAT_MS=1000 ./mailbox-blood &
 python3 smoke_bench.py http://127.0.0.1:18110 dummy-token 1000
 python3 regression.py ./mailbox-blood
@@ -166,8 +182,8 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (132 checks) covers torn-tail rejection (ASCII and
-mid-UTF-8), missing-newline repair, ack-spacing id allocation,
+`regression.py` (141 checks) covers torn-import rejection (ASCII and
+mid-UTF-8) with fix-and-retry recovery, missing-newline import, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
 failure (append path) `-32603`, and the PR #2 header matrix (DELETE
@@ -229,7 +245,7 @@ original fixtures cleaned on every handoff path)
 + 1 independent assertion floor); both scripts print their exact
 count and fail below their literal floor constants.
 
-## Bench 2026-12-27, measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
+## Bench 2026-12-27 (JSONL era; bsqlite numbers in BENCH.md), measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)
 
 | op | c1 p50 | c1 p99 | c1 rps | c10 p50 | c10 p99 | c10 rps |
@@ -257,9 +273,11 @@ read p50 0.765ms on a ~1001-line file the bench itself had written.
 - **`pkg/mcp` exists but is stdio-only**: `mcp.Session` state machine +
   `mcp.stdio.Runner`; no HTTP transport in the 0.0.24 signatures, so the
   JSON-RPC layer here is hand-rolled.
-- **`pkg/bsqlite` exists** (`bsqlite.Database.open/open_rw`, prepare/bind/
-  step) but was not tried; JSONL was enough for the spike. Next slice if
-  storage matters — read/post are O(file) today.
+- **`pkg/bsqlite` storage landed** (this slice): WAL, bound
+  statements, transactional ids, JSONL import. Numbers and method:
+  [BENCH.md](BENCH.md). Open-per-call admission cost is the thing to
+  watch; a persistent connection in layer state is the next lever if
+  it dominates.
 - **Handler serialization**: `BodyPlan.Worker` + `WorkerPool` could
   parallelize `handle`, but storage appends/id allocation would need a
   mutex (and reads a shared cache or RwLock) to stay correct; not tried.
@@ -272,6 +290,7 @@ read p50 0.765ms on a ~1001-line file the bench itself had written.
 
 ## Next slices
 
-`pkg/bsqlite` storage, WorkerPool parallel handlers with storage locking,
-per-principal tokens, `pkg/mcp` Session reuse if an HTTP transport lands
-upstream.
+Persistent bsqlite connection (layer state) if open-per-call
+admission dominates, WorkerPool parallel handlers with storage
+locking, per-principal tokens, `pkg/mcp` Session reuse if an HTTP
+transport lands upstream, backup/restore + checkpoint policy.

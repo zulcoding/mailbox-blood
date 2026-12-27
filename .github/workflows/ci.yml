@@ -33,9 +33,10 @@ jobs:
           /tmp/blood/blood build --release --opt 3 -o mailbox-blood
       - name: Smoke + bench (seeded fixture, 1s heartbeat)
         run: |
-          python3 -m py_compile smoke_bench.py regression.py compat_probe.py
+          python3 -m py_compile smoke_bench.py regression.py compat_probe.py bench_storage.py
           python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl
-          MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
+          MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.db \
+            MAILBOX_BLOOD_IMPORT_JSONL=/tmp/mb-fixture.jsonl \
             MAILBOX_BLOOD_PORT=18110 MAILBOX_BLOOD_HEARTBEAT_MS=1000 \
             ./mailbox-blood &
           echo $! > /tmp/mb.pid
@@ -43,26 +44,29 @@ jobs:
           python3 smoke_bench.py http://127.0.0.1:18110 dummy-token 100
           kill "$(cat /tmp/mb.pid)"
           sleep 1
-          MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
+          MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.db \
+            MAILBOX_BLOOD_IMPORT_JSONL=/tmp/mb-fixture.jsonl \
             MAILBOX_BLOOD_PORT=18110 MAILBOX_BLOOD_HEARTBEAT_MS=1000 \
             ./mailbox-blood &
           echo $! > /tmp/mb.pid
           sleep 1
           python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
           kill "$(cat /tmp/mb.pid)"
-      - name: Regression 132 checks (torn tail, ack spacing, SSE decode, -32603, compat, PR2 headers)
+      - name: Regression 141 checks (bsqlite WAL/import/corrupt/concurrent, ack spacing, SSE decode, -32603, compat, PR2 headers)
         run: |
           set -o pipefail
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          grep -q "^RESULT ALL PASS (132 checks)$" /tmp/regression.out
+          grep -q "^RESULT ALL PASS (141 checks)$" /tmp/regression.out
       - name: MCP compat probe 352 checks (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail
           python3 compat_probe.py ./mailbox-blood | tee /tmp/compat.out
           grep -q "^RESULT ALL PASS (352 checks)$" /tmp/compat.out
+      - name: Storage bench 1k/10k c1+c10 (numbers in log, method in BENCH.md)
+        run: python3 bench_storage.py ./mailbox-blood 1000 10000
       - name: Required files + pins
         run: |
-          for f in main.blood package.blood README.md COMPARE.md COMPAT.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py; do
+          for f in main.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py; do
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
           grep -q "0.0.24" README.md

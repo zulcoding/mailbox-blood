@@ -1495,7 +1495,8 @@ class Spawned:
             raise
 
     def _unlink(self):
-        for path in (self.data, self.data + ".sessions"):
+        for path in (self.data, self.data + ".sessions",
+                     self.data + "-wal", self.data + "-shm"):
             try:
                 if os.path.isdir(path):
                     os.rmdir(path)
@@ -1511,6 +1512,7 @@ class Spawned:
             env = dict(os.environ)
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
+            env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
             env.update(MAILBOX_BLOOD_TOKEN=self.token,
                        MAILBOX_BLOOD_DATA=self.data,
                        MAILBOX_BLOOD_PORT=str(self.port),

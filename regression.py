@@ -111,7 +111,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 132
+EXPECTED_CHECKS = 141
 
 
 def free_port():
@@ -179,7 +179,10 @@ def cleanup_temps():
     it never calls stop()."""
     stop_live_servers()
     for path in _TEMP_FILES:
-        for candidate in (path, path + ".sessions"):
+        for candidate in (path, path + ".sessions", path + ".db",
+                          path + ".db-wal", path + ".db-shm",
+                          path + ".db.sessions", path + "-wal",
+                          path + "-shm"):
             try:
                 os.unlink(candidate)
             except OSError:
@@ -665,6 +668,21 @@ class Server:
 
     def __init__(self, data_path, extra_env=None):
         self.data_path = data_path
+        # bsqlite storage: a non-empty non-SQLite fixture file is a
+        # legacy JSONL import source (MAILBOX_BLOOD_IMPORT_JSONL)
+        # with the database beside it at <path>.db; an empty,
+        # missing, directory, or SQLite fixture is the database
+        # path itself (MAILBOX_BLOOD_DATA).
+        self.db_path = data_path
+        self.import_path = None
+        try:
+            with open(data_path, "rb") as _f:
+                _head = _f.read(16)
+            if _head and _head != b"SQLite format 3\x00":
+                self.import_path = data_path
+                self.db_path = data_path + ".db"
+        except OSError:
+            pass
         self.extra_env = extra_env or {}
         self.token = self.extra_env.get(
             "MAILBOX_BLOOD_TOKEN", "dummy-" + secrets.token_hex(16))
@@ -698,8 +716,11 @@ class Server:
             env = dict(os.environ)
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
+            env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
+            if self.import_path:
+                env["MAILBOX_BLOOD_IMPORT_JSONL"] = self.import_path
             env.update(MAILBOX_BLOOD_TOKEN=self.token,
-                       MAILBOX_BLOOD_DATA=self.data_path,
+                       MAILBOX_BLOOD_DATA=self.db_path,
                        MAILBOX_BLOOD_PORT=str(self.port),
                        MAILBOX_BLOOD_HEARTBEAT_MS="1000",
                        MAILBOX_BLOOD_REQUIRE_SESSION="0",
@@ -888,7 +909,9 @@ class Server:
             if self.proc.poll() is None:
                 self.proc.kill()
             self.proc.wait()
-        for candidate in (self.data_path, self.data_path + ".sessions"):
+        for candidate in (self.data_path, self.data_path + ".sessions",
+                          self.db_path, self.db_path + ".sessions",
+                          self.db_path + "-wal", self.db_path + "-shm"):
             if os.path.isdir(candidate):
                 shutil.rmtree(candidate, ignore_errors=True)
             try:
@@ -911,12 +934,23 @@ MSG1 = json.dumps({"id": 1, "sender": "alice", "recipient": "bob",
 path = with_data(MSG1 + "\n" + '{"id":2,"sender":"alice","recip')
 srv = Server(path)
 resp, posted = srv.post(subject="after-torn")
-check("torn tail post rejected -32603",
-      resp.get("error", {}).get("code") == -32603 and posted is None,
+check("torn import post rejected -32603 import error",
+      resp.get("error", {}).get("code") == -32603 and posted is None
+      and "import" in resp.get("error", {}).get("message", ""),
       json.dumps(resp)[:160])
+resp, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+check("torn import read rejected -32603, no partial import",
+      resp.get("error", {}).get("code") == -32603 and inbox is None
+      and "import" in resp.get("error", {}).get("message", ""),
+      json.dumps(resp)[:160])
+# Fixing the import file recovers: the failed import left no
+# marker and no rows, so the retry imports cleanly.
+with open(path, "w") as _f:
+    _f.write(MSG1 + "\n")
 _, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
-check("torn tail inbox keeps only valid msg",
-      [m["subject"] for m in inbox["messages"]] == ["first"], json.dumps(inbox))
+check("fixed import file recovers with preserved msg",
+      [m["subject"] for m in inbox["messages"]] == ["first"],
+      json.dumps(inbox))
 srv.stop()
 
 # 1b. controlled over-limit inbox: known total 51, limit 50 ->
@@ -940,10 +974,10 @@ srv.stop()
 path = with_data(MSG1)  # no trailing newline
 srv = Server(path)
 resp, posted = srv.post(subject="second")
-check("no-newline valid tail post ok id=2",
+check("no-newline valid import post ok id=2",
       posted is not None and posted["id"] == 2, json.dumps(resp)[:160])
 _, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
-check("both readable after repair",
+check("both readable after no-newline import",
       [m["subject"] for m in inbox["messages"]] == ["first", "second"],
       json.dumps(inbox))
 srv.stop()
@@ -981,9 +1015,10 @@ check("sse absent filter is global",
 srv.stop()
 
 # 5. storage failures -> -32603, read and write paths separately.
-# Write: data file under a nonexistent parent reads as empty, so the
-# post reaches the append and fails there ("storage write failed").
-srv = Server(os.path.join(temp_dir(), "nope", "data.jsonl"))
+# Write: the database parent is a regular file, so creating the
+# database fails ("storage write failed"). A merely nonexistent
+# parent is created by bsqlite and is not a failure anymore.
+srv = Server("/proc/mailbox-blood-nope/data.db")
 resp, posted = srv.post(subject="nowhere")
 check("storage write failure -32603",
       resp.get("error", {}).get("code") == -32603 and posted is None
@@ -2068,8 +2103,123 @@ with Server(path, extra_env={
           and h.get("access-control-allow-origin")
           == "https://dummy.example", str(status))
 
-_temp_snapshot = list(_TEMP_FILES) + [p + ".sessions"
-                                      for p in _TEMP_FILES] \
+
+# 17. bsqlite storage: restart persistence, WAL, concurrency, ack,
+# corrupt-database fail-closed, and JSONL import semantics.
+import sqlite3
+import threading
+
+path = with_data("")
+srv = Server(path)
+_, p1 = srv.post(subject="persist-1")
+_, ack1 = srv.tool("ack_message", {"id": p1["id"]})
+srv.restart()
+_, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+_, p2 = srv.post(subject="persist-2")
+check("bsqlite restart persistence: acked survives, ids continue",
+      [m["subject"] for m in inbox["messages"]] == ["persist-1"]
+      and inbox["messages"][0]["acked"] is True
+      and p2["id"] == p1["id"] + 1,
+      json.dumps(inbox)[:160])
+_con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+_mode = _con.execute("PRAGMA journal_mode").fetchone()[0]
+_tables = {r[0] for r in _con.execute(
+    "SELECT name FROM sqlite_schema WHERE type='table'")}
+_plan = " ".join(str(r) for r in _con.execute(
+    "EXPLAIN QUERY PLAN SELECT id FROM messages "
+    "WHERE recipient='bob' ORDER BY id DESC LIMIT 5"))
+_con.close()
+check("bsqlite WAL mode + messages/acks/meta + recipient index plan",
+      _mode == "wal" and {"messages", "acks", "meta"} <= _tables
+      and "idx_messages_recipient_id" in _plan,
+      f"mode={_mode} tables={_tables} plan={_plan[:160]}")
+_ids = []
+_errors = []
+def _poster(n):
+    try:
+        for i in range(5):
+            _, posted = srv.post(subject=f"conc-{n}-{i}")
+            _ids.append(posted["id"])
+    except Exception as err:  # noqa: BLE001 - reported via check
+        _errors.append(repr(err))
+_threads = [threading.Thread(target=_poster, args=(n,))
+            for n in range(10)]
+for _t in _threads:
+    _t.start()
+for _t in _threads:
+    _t.join()
+_, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 100})
+check("bsqlite concurrent posts: 50 unique ids, count exact",
+      not _errors and len(_ids) == 50 and len(set(_ids)) == 50
+      and inbox["count"] == 52,
+      f"errors={_errors[:2]} ids={len(_ids)}/{len(set(_ids))} "
+      f"count={inbox['count']}")
+_, ack_again = srv.tool("ack_message", {"id": p1["id"]})
+resp, ack_unknown = srv.tool("ack_message", {"id": 999999})
+check("bsqlite ack idempotent already:true, unknown isError",
+      ack_again == {"id": p1["id"], "acked": True, "already": True}
+      and ack_unknown == {"error": "message not found",
+                          "id": 999999, "acked": False},
+      f"{ack_again} {ack_unknown}")
+srv.stop()
+
+path = with_data("")
+with open(path, "wb") as _f:
+    _f.write(b"this is not a sqlite database at all" * 8)
+srv = Server(path)
+resp, posted = srv.post(subject="corrupt")
+resp2, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+check("bsqlite corrupt DB fail-closed -32603, never empty",
+      resp.get("error", {}).get("code") == -32603 and posted is None
+      and resp2.get("error", {}).get("code") == -32603
+      and inbox is None,
+      f"{json.dumps(resp)[:120]} {json.dumps(resp2)[:120]}")
+srv.stop()
+
+_import_fixture = (
+    MSG1 + "\n"
+    + '{"ack" : 1}\n'
+    + "  \t" + json.dumps({"id": 5, "sender": "alice",
+                            "recipient": "bob", "subject": "five",
+                            "body": "b", "acked": True}) + " \r\n"
+    + '{"ack":9}\n')
+srv = Server(with_data(_import_fixture))
+_, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+_, posted = srv.post(subject="after-import")
+check("bsqlite import preserves ids/acked, ack-only pushes counter",
+      [(m["id"], m["acked"]) for m in inbox["messages"]]
+      == [(1, True), (5, True)]
+      and posted["id"] == 10 and posted["acked"] is False,
+      f"{json.dumps(inbox)[:160]} posted={posted}")
+srv.stop()
+
+srv = Server(with_data(MSG1 + "\n" + MSG1 + "\n"))
+resp, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+check("bsqlite import duplicate message id fails closed",
+      resp.get("error", {}).get("code") == -32603 and inbox is None
+      and "import" in resp.get("error", {}).get("message", ""),
+      json.dumps(resp)[:160])
+srv.stop()
+
+path = with_data("")
+srv = Server(path)
+srv.post(subject="already-here")
+_import_src = with_data(MSG1 + "\n")
+srv.extra_env["MAILBOX_BLOOD_IMPORT_JSONL"] = _import_src
+srv.restart()
+resp, inbox = srv.tool("read_inbox", {"recipient": "bob", "limit": 10})
+check("bsqlite import into non-empty DB fails, no silent merge",
+      resp.get("error", {}).get("code") == -32603 and inbox is None
+      and "import" in resp.get("error", {}).get("message", ""),
+      json.dumps(resp)[:160])
+srv.stop()
+
+_temp_snapshot = list(_TEMP_FILES) + [p + suffix
+                                      for p in _TEMP_FILES
+                                      for suffix in (".sessions", ".db",
+                                                     ".db-wal", ".db-shm",
+                                                     ".db.sessions",
+                                                     "-wal", "-shm")] \
     + list(_TEMP_DIRS)
 cleanup_temps()
 check("temp fixtures cleaned up (data, .sessions, dirs)",
