@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (141 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
+`regression.py` (155 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -123,15 +123,18 @@ All statements are prepared with bound parameters; post/ack run in
 `BEGIN IMMEDIATE` transactions and id allocation happens inside the
 post transaction, so concurrent posters never share an id and an
 acked id is never reused. Each tool call opens its own connection
-(read-only for read/list), preserving re-read-per-request semantics:
-external corruption fails closed with `-32603`, restoring the file
-recovers. Sessions stay in the append-only `<data>.sessions` sidecar.
+(read-only for read/list except when import is pending); count and
+page share one read snapshot. An existing zero-byte, schema-less, or
+corrupt database fails closed with `-32603` instead of being rebuilt.
+Restoring the database recovers without restarting. Sessions stay in
+the append-only `<data>.sessions` sidecar.
 
 Legacy JSONL is import-only: set `MAILBOX_BLOOD_IMPORT_JSONL` to the
 old file and it is imported once into a fresh database on first
 storage access — ids and `acked` preserved, `{"ack" : 1}` spacing
 and outer-whitespace records accepted, ack-only records push the id
-counter past them. The import is one transaction: any torn/invalid
+counter past them. Parsing happens before the write lock; the import
+checks the marker and target emptiness inside its transaction. Any torn/invalid
 line, duplicate message id, or a non-empty target without an import
 marker fails the whole import with `-32603` ("storage import
 failed") and leaves no partial rows; fixing the file and retrying
@@ -182,7 +185,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (141 checks) covers torn-import rejection (ASCII and
+`regression.py` (155 checks) covers torn-import rejection (ASCII and
 mid-UTF-8) with fix-and-retry recovery, missing-newline import, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write

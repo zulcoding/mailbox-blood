@@ -1473,8 +1473,11 @@ class Spawned:
             else "dummy-" + secrets.token_hex(16)
         self.owns_data = data is None
         if data is None:
-            fd, data = tempfile.mkstemp(suffix=".jsonl")
+            # Reserve a unique name; first storage access needs the
+            # database path to be absent, not an existing empty file.
+            fd, data = tempfile.mkstemp(suffix=".db")
             os.close(fd)
+            os.unlink(data)
         self.data = data
         self.proc = None
         self.port = None

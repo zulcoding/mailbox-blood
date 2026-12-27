@@ -32,13 +32,13 @@ parallel agent load), so no local numbers are claimed.
 Reading: correctness/viability passes (WAL, bound statements,
 transactional ids, import, fail-closed — regression 141 checks),
 but latency still grows ~2× from 1k→10k rows despite indexed
-queries. The cost is bsqlite's per-open admission validation:
-every tool call opens a fresh connection (deliberately, to keep
-re-read-per-request/corruption-recovery semantics), and admission
-walks the database. The `ensure_schema` fast path (skip DDL +
-counter seed when present) already cut 10k read p50 5.394→3.525ms
-and post 5.041→3.065ms between CI runs. Next lever, not in this
-slice: one persistent connection in layer state (admission once),
+queries. Per-open bsqlite admission is a candidate cost: each call
+opens a fresh connection to keep re-read-per-request and recovery
+semantics. The run with the schema fast path measured 10k read p50
+3.525ms and post p50 3.065ms, versus 5.394ms and 5.041ms in an
+earlier CI run. These cross-run numbers do not isolate admission,
+the fast path, or runner noise. A next experiment is to profile opens
+and compare with one persistent connection in layer state,
 accepting that external file replacement/corruption then needs a
 reopen policy; `open_rw_trusted` would also skip admission but
 weakens corrupt-database fail-closed, so it was not used.

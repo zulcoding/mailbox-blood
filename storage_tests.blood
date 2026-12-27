@@ -1,0 +1,94 @@
+namespace mb
+
+// Two connections, with the writer committing exactly after the app's
+// count and before its page query. The next read must see the new row.
+test "inbox count and rows share a WAL snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mb-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/mailbox.db"
+        let writer = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move writer)
+        assert prepare_writer(mut writer, true)?
+        let sync = writer.query("PRAGMA synchronous")?
+        assert cell_i64(sync, 0, 0) == .Some(2)
+        let _ = writer.exec("INSERT INTO messages (id, sender, recipient, subject, body) VALUES (1, 'alice', 'bob', 'first', '')")?
+        let reader = bsqlite.Database.open(path.clone())?
+        defer bsqlite.Database.close(move reader)
+        let before = read_page(mut reader, "bob", 10, .None, || -> () {
+            let _ = writer.exec("INSERT INTO messages (id, sender, recipient, subject, body) VALUES (2, 'alice', 'bob', 'second', '')")?
+        })?
+        match before {
+            .Rows(total, rows) => {
+                assert total == 1 && rows.len() == 1
+                assert cell_i64(rows, 0, 0) == .Some(1)
+            },
+            _ => assert false,
+        }
+        let after = read_page(mut reader, "bob", 10, .None, || { () })?
+        match after {
+            .Rows(total, rows) => {
+                assert total == 2 && rows.len() == 2
+                assert cell_i64(rows, 0, 0) == .Some(2)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+// Stage both imports before either acquires the lock. A same-path
+// winner must make the second apply a no-op, not a duplicate insert.
+test "legacy import rechecks the same-path marker under the write lock" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mb-import-marker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "${dir}/mailbox.db"
+        let source = "${dir}/legacy.jsonl"
+        std.sys.write_text(source.clone(), "{\"id\":1,\"sender\":\"alice\",\"recipient\":\"bob\",\"subject\":\"first\",\"body\":\"\"}\n")?
+        let first = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move first)
+        assert prepare_writer(mut first, true)?
+        let second = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move second)
+        assert prepare_writer(mut second, false)?
+        assert meta_get(mut second, "imported_from")? is .None
+        let original = parse_import(source.clone())
+        let rival = parse_import(source.clone())
+        assert original is .Some(_) && rival is .Some(_)
+        assert apply_import(mut first, source.clone(), original) == 0
+        assert apply_import(mut second, source.clone(), rival) == 0
+        assert meta_get(mut second, "imported_from")? == .Some(source)
+        let count = second.query("SELECT COUNT(*) FROM messages")?
+        assert cell_i64(count, 0, 0) == .Some(1)
+    }
+}
+
+// A post committed after parsing but before import's write lock must
+// not inherit a legacy ack-only record with the same id.
+test "legacy import rechecks target emptiness under the write lock" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mb-import-post")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "${dir}/mailbox.db"
+        let source = "${dir}/legacy.jsonl"
+        std.sys.write_text(source.clone(), "{\"ack\":1}\n")?
+        let importer = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move importer)
+        assert prepare_writer(mut importer, true)?
+        let poster = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move poster)
+        assert prepare_writer(mut poster, false)?
+        let parsed = parse_import(source.clone())
+        assert parsed is .Some(_)
+        let _ = poster.exec("BEGIN IMMEDIATE; INSERT INTO messages (id, sender, recipient, subject, body) VALUES (1, 'alice', 'bob', 'rival post', ''); UPDATE meta SET value = '2' WHERE key = 'next_id'; COMMIT")?
+        assert apply_import(mut importer, source, parsed) == 1
+        assert meta_get(mut importer, "imported_from")? is .None
+        assert meta_get(mut importer, "next_id")? == .Some("2")
+        let row = importer.query("SELECT acked FROM messages WHERE id = 1")?
+        assert cell_i64(row, 0, 0) == .Some(0)
+        let acks = importer.query("SELECT COUNT(*) FROM acks")?
+        assert cell_i64(acks, 0, 0) == .Some(0)
+    }
+}

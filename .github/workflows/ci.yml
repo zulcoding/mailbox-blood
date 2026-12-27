@@ -31,9 +31,13 @@ jobs:
           /tmp/blood/blood pkg lock
           /tmp/blood/blood check
           /tmp/blood/blood build --release --opt 3 -o mailbox-blood
+      - name: Storage transaction and bench unit regressions
+        run: |
+          /tmp/blood/blood test storage_tests.blood
+          python3 -m unittest -v test_bench_storage
       - name: Smoke + bench (seeded fixture, 1s heartbeat)
         run: |
-          python3 -m py_compile smoke_bench.py regression.py compat_probe.py bench_storage.py
+          python3 -m py_compile smoke_bench.py regression.py compat_probe.py bench_storage.py test_bench_storage.py
           python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl
           MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.db \
             MAILBOX_BLOOD_IMPORT_JSONL=/tmp/mb-fixture.jsonl \
@@ -52,11 +56,11 @@ jobs:
           sleep 1
           python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
           kill "$(cat /tmp/mb.pid)"
-      - name: Regression 141 checks (bsqlite WAL/import/corrupt/concurrent, ack spacing, SSE decode, -32603, compat, PR2 headers)
+      - name: Regression 155 checks (bsqlite WAL/import/corrupt/concurrent, ack spacing, SSE decode, -32603, compat, PR2 headers)
         run: |
           set -o pipefail
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          grep -q "^RESULT ALL PASS (141 checks)$" /tmp/regression.out
+          grep -q "^RESULT ALL PASS (155 checks)$" /tmp/regression.out
       - name: MCP compat probe 352 checks (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail

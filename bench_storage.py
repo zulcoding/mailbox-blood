@@ -11,6 +11,8 @@ request, Python loadgen on loopback, same box). Prints one JSON
 object per cell: p50/p99 ms and rps. Read/list run before post so
 the fixture size is exact for reads; post adds n rows.
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import http.client
 import json
 import os
@@ -19,11 +21,8 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
-BIN = sys.argv[1] if len(sys.argv) > 1 else "./mailbox-blood"
-SIZES = [int(a) for a in sys.argv[2:]] or [1000, 10000]
 TOKEN = "dummy-bench-token"
 N_C1 = 200
 N_C10 = 500
@@ -38,21 +37,25 @@ def free_port():
 
 
 def call(port, name, args):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                        "params": {"name": name, "arguments": args}})
-    t0 = time.perf_counter()
-    c.request("POST", "/mcp", body,
-              {"Content-Type": "application/json",
-               "Accept": "application/json",
-               "Authorization": f"Bearer {TOKEN}"})
-    r = c.getresponse()
-    data = r.read()
-    dt = (time.perf_counter() - t0) * 1000
-    c.close()
-    assert r.status == 200, (r.status, data[:200])
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as c:
+        t0 = time.perf_counter()
+        c.request("POST", "/mcp", body,
+                  {"Content-Type": "application/json",
+                   "Accept": "application/json",
+                   "Authorization": f"Bearer {TOKEN}"})
+        r = c.getresponse()
+        data = r.read()
+        dt = (time.perf_counter() - t0) * 1000
+    if r.status != 200:
+        raise RuntimeError(f"{name}: HTTP {r.status}: {data[:200]!r}")
     resp = json.loads(data)
-    assert "result" in resp, resp
+    result = resp.get("result") if isinstance(resp, dict) else None
+    if (not isinstance(result, dict) or result.get("isError") is not False
+            or resp.get("jsonrpc") != "2.0" or resp.get("id") != 1
+            or "error" in resp):
+        raise RuntimeError(f"{name}: unsuccessful tool reply: {data[:200]!r}")
     return dt
 
 
@@ -67,23 +70,20 @@ OPS = {
 
 def bench(port, op, concurrency, n):
     name, args = OPS[op]
-    lat = []
-    lock = threading.Lock()
+    if concurrency < 1 or n < 1:
+        raise ValueError("concurrency and sample count must be positive")
 
     def worker(count):
-        local = [call(port, name, args) for _ in range(count)]
-        with lock:
-            lat.extend(local)
+        return [call(port, name, args) for _ in range(count)]
 
-    per = n // concurrency
+    per, extra = divmod(n, concurrency)
     t0 = time.perf_counter()
-    threads = [threading.Thread(target=worker, args=(per,))
-               for _ in range(concurrency)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        batches = pool.map(worker, (per + (i < extra) for i in range(concurrency)))
+        lat = [sample for batch in batches for sample in batch]
     wall = time.perf_counter() - t0
+    if len(lat) != n:
+        raise RuntimeError(f"{op}: expected {n} samples, got {len(lat)}")
     lat.sort()
     return {"op": op, "c": concurrency, "n": len(lat),
             "p50_ms": round(statistics.median(lat), 3),
@@ -92,7 +92,7 @@ def bench(port, op, concurrency, n):
             "rps": round(len(lat) / wall)}
 
 
-def run_size(size):
+def run_size(binary, size):
     tmp = tempfile.mkdtemp(prefix="mb-bench-")
     seed = os.path.join(tmp, "seed.jsonl")
     with open(seed, "w") as f:
@@ -107,7 +107,7 @@ def run_size(size):
                MAILBOX_BLOOD_IMPORT_JSONL=seed,
                MAILBOX_BLOOD_PORT=str(port),
                MAILBOX_BLOOD_HEARTBEAT_MS="15000")
-    proc = subprocess.Popen([BIN], env=env,
+    proc = subprocess.Popen([binary], env=env,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     try:
@@ -141,5 +141,7 @@ def run_size(size):
         proc.wait()
 
 
-for size in SIZES:
-    run_size(size)
+if __name__ == "__main__":
+    binary = sys.argv[1] if len(sys.argv) > 1 else "./mailbox-blood"
+    for size in [int(a) for a in sys.argv[2:]] or [1000, 10000]:
+        run_size(binary, size)

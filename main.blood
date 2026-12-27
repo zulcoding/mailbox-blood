@@ -80,8 +80,13 @@ fn classify(line_in: str) -> (bool, u64, u64) {
     if raw.len != line.len() {
         return (false, 0, 0)
     }
-    let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
-    if mid > 0 {
+    let id_field = try { cur.get_field("id")? } catch { _ => return (false, 0, 0) }
+    let ack_field = try { cur.get_field("ack")? } catch { _ => return (false, 0, 0) }
+    if id_field is .Some(id) {
+        let mid = try { id.as_u64()? } catch { _ => return (false, 0, 0) }
+        if mid == 0 || ack_field is .Some(_) {
+            return (false, 0, 0)
+        }
         let ok = req_str(cur, "sender") is .Some(_)
             && req_str(cur, "recipient") is .Some(_)
             && req_str(cur, "subject") is .Some(_)
@@ -95,7 +100,9 @@ fn classify(line_in: str) -> (bool, u64, u64) {
         }
         return (ok, 0, if ok { mid } else { 0 })
     }
-    let ack = try { cur.u64_or("ack", 0)? } catch { _ => 0 }
+    let ack = if ack_field is .Some(a) {
+        try { a.as_u64()? } catch { _ => return (false, 0, 0) }
+    } else { 0 }
     if ack > 0 {
         return (true, ack, 0)
     }
@@ -136,44 +143,47 @@ fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
     v.as_str()
 }
 
-// Create schema + indexes if absent, switch to WAL (verified from
-// the pragma result, not assumed), seed the id counter past any
-// existing message/ack id. False = storage failure (corrupt or
-// foreign-schema database, unwritable path, non-WAL result): the
-// caller fails closed, never treats it as an empty mailbox.
-fn ensure_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
-    try {
-        let mode = db.query("PRAGMA journal_mode=WAL")?
-        if (cell_str(mode, 0, 0) ?? "") != "wal" {
-            return false
-        }
-        let _ = db.exec("PRAGMA synchronous=FULL")?
-        // Fast path: schema + counter already present (the common
-        // case) skips the DDL batch and the counter seed scan.
-        let ready = db.query(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type IN ('table', 'index') AND name IN ('messages', 'acks', 'meta', 'idx_messages_recipient_id', 'idx_messages_recipient_unread')")?
-        if (cell_i64(ready, 0, 0) ?? 0) == 5
-            && meta_get(mut db, "next_id") is .Some(_) {
-            return true
-        }
-        let _ = db.exec(
-            "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1)));CREATE TABLE IF NOT EXISTS acks (id INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages (recipient, id);CREATE INDEX IF NOT EXISTS idx_messages_recipient_unread ON messages (recipient, acked, id);")?
-        let _ = db.exec(
-            "INSERT OR IGNORE INTO meta (key, value) SELECT 'next_id', CAST(COALESCE(MAX(id), 0) + 1 AS TEXT) FROM (SELECT id FROM messages UNION ALL SELECT id FROM acks)")?
-        true
-    } catch { _ => false }
-}
-
 fn meta_get(mut db: bsqlite.Database, key: str) -> Option<str>
-    needs { std.sys.Fs }
+    needs { std.sys.Fs } fails { bsqlite.Error }
 {
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
-    let rs = try { db.query_params("SELECT value FROM meta WHERE key = ?", params.view_of())? }
-        catch { _ => return .None }
+    let rs = db.query_params("SELECT value FROM meta WHERE key = ?", params.view_of())?
     if rs.len() == 0 {
         return .None
     }
-    cell_str(rs, 0, 0)
+    let value = cell_str(rs, 0, 0) ?? fail bsqlite.Error.Corrupt
+    .Some(value)
+}
+
+fn schema_ready(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ready = db.query(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE (type = 'table' AND name IN ('messages', 'acks', 'meta')) OR (type = 'index' AND name IN ('idx_messages_recipient_id', 'idx_messages_recipient_unread'))")?
+    (cell_i64(ready, 0, 0) ?? 0) == 5 && (meta_get(mut db, "next_id")? is .Some(_))
+}
+
+// Only an absent database may be initialized. Publish the entire
+// schema and next_id together, before switching to WAL (which by
+// itself would publish a present but schema-less database).
+fn prepare_writer(mut db: bsqlite.Database, initialize: bool) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    if !initialize && !(schema_ready(mut db)?) {
+        return false
+    }
+    let _ = db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL")?
+    let sync = db.query("PRAGMA synchronous")?
+    if (cell_i64(sync, 0, 0) ?? -1) != 2 {
+        return false
+    }
+    if initialize {
+        let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+            let _ = tx.exec(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1)));CREATE TABLE acks (id INTEGER PRIMARY KEY);CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);CREATE INDEX idx_messages_recipient_id ON messages (recipient, id);CREATE INDEX idx_messages_recipient_unread ON messages (recipient, acked, id);INSERT INTO meta (key, value) VALUES ('next_id', '1');")?
+            true
+        })?
+    }
+    let mode = db.query("PRAGMA journal_mode=WAL")?
+    (cell_str(mode, 0, 0) ?? "") == "wal"
 }
 
 // One-time legacy JSONL import. Returns 0 = ok (imported now or
@@ -188,20 +198,14 @@ fn meta_get(mut db: bsqlite.Database, key: str) -> Option<str>
 // same path after a successful import is a no-op (marker in meta),
 // so the env can stay set across restarts; pointing it at a
 // different file afterwards fails instead of merging silently.
-fn maybe_import(mut db: bsqlite.Database) -> u64
-    needs { std.sys.Fs, std.sys.Env }
-{
-    let path = import_path() ?? return 0
-    if meta_get(mut db, "imported_from") is .Some(done) {
-        return if done == path { 0 } else { 1 }
-    }
-    let counts = try {
-        db.query("SELECT (SELECT COUNT(*) FROM messages) + (SELECT COUNT(*) FROM acks)")?
-    } catch { _ => return 2 }
-    if (cell_i64(counts, 0, 0) ?? -1) != 0 {
-        return 1
-    }
-    let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return 1 }
+struct LegacyImport {
+    messages: Vec<Stored>,
+    ack_ids: Vec<u64>,
+    max_id: u64,
+}
+
+fn parse_import(path: str) -> Option<LegacyImport> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
     let messages: Vec<Stored> = []
     let ack_ids: Vec<u64> = []
     let max_id: u64 = 0
@@ -212,11 +216,11 @@ fn maybe_import(mut db: bsqlite.Database) -> u64
         }
         let (valid, ack, mid) = classify(line.clone())
         if !valid {
-            return 1
+            return .None
         }
         if ack > 0 {
             if ack > 9223372036854775807 {
-                return 1
+                return .None
             }
             ack_ids.push(ack)
             if ack > max_id {
@@ -224,7 +228,7 @@ fn maybe_import(mut db: bsqlite.Database) -> u64
             }
         } else {
             if mid > 9223372036854775807 {
-                return 1
+                return .None
             }
             let m = stored_of(line)
             if m.acked {
@@ -236,8 +240,41 @@ fn maybe_import(mut db: bsqlite.Database) -> u64
             }
         }
     }
-    let imported = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+    .Some(LegacyImport { messages: messages, ack_ids: ack_ids, max_id: max_id })
+}
+
+fn maybe_import(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let path = import_path() ?? return 0
+    let marker = try { meta_get(mut db, "imported_from")? } catch { _ => return 2 }
+    if marker is .Some(done) {
+        return if done == path { 0 } else { 1 }
+    }
+    let parsed = parse_import(path.clone())
+    apply_import(mut db, path, parsed)
+}
+
+fn apply_import(mut db: bsqlite.Database, path: str, parsed: Option<LegacyImport>) -> u64
+    needs { std.sys.Fs }
+{
+    try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+            // Parsing can overlap another importer or a post. Only the
+            // marker and emptiness in the locked snapshot authorize writes.
+            let marker = try { meta_get(mut tx, "imported_from")? } catch { _ => return 2 }
+            if marker is .Some(done) {
+                return if done == path { 0 } else { 1 }
+            }
+            let rows = parsed ?? return 1
+            let messages = rows.messages
+            let ack_ids = rows.ack_ids
+            let max_id = rows.max_id
+            let counts = try {
+                tx.query("SELECT (SELECT COUNT(*) FROM messages) + (SELECT COUNT(*) FROM acks)")?
+            } catch { _ => return 2 }
+            let total = cell_i64(counts, 0, 0) ?? return 2
+            if total != 0 {
+                return 1
+            }
             // Batched bound inserts (100 rows per statement):
             // placeholders are generated, values are always bound.
             let start: u64 = 0
@@ -292,22 +329,27 @@ fn maybe_import(mut db: bsqlite.Database) -> u64
             let _ = tx.exec_params(
                 "INSERT INTO meta (key, value) VALUES ('imported_from', ?)",
                 ip.view_of())?
-            true
+            0
         })?
-    } catch { _ => false }
-    if imported { 0 } else { 1 }
+    } catch { _ => 1 }
 }
 
 // Open a writer connection with schema ensured and any pending
 // import applied. (code, db): code 0 ok, 1 import failed, 2 storage
 // open/schema failed; db is .Some exactly when code == 0 (a failed
 // connection is closed here, never leaked half-open).
-fn open_writer() -> (u64, Option<bsqlite.Database>)
+fn open_writer(existed: bool) -> (u64, Option<bsqlite.Database>)
     needs { std.sys.Fs, std.sys.Env }
 {
     let db = try { bsqlite.Database.open_rw(data_path())? }
         catch { _ => return (2, .None) }
-    if !ensure_schema(mut db) {
+    // open_rw is lazy. Recheck the name after opening so a file
+    // that appeared since the caller's existence check isn't initialized.
+    let ready = try {
+        let initialize = !existed && !(std.sys.Fs.exists(data_path())?)
+        prepare_writer(mut db, initialize)?
+    } catch { _ => false }
+    if !ready {
         bsqlite.Database.close(move db)
         return (2, .None)
     }
@@ -429,7 +471,7 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
         return rpc_error(id_raw, -32602, "invalid params: sender and recipient must be non-empty")
     }
     let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    let (code, opened) = open_writer()
+    let (code, opened) = open_writer(existed)
     let db = match opened {
         .Some(db) => db,
         .None => return rpc_error(id_raw, -32603,
@@ -443,7 +485,7 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
     // and an imported ack-only id is never reused.
     let allocated: Option<u64> = try {
         db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<u64> {
-            let raw = meta_get(mut tx, "next_id") ?? return .None
+            let raw = meta_get(mut tx, "next_id")? ?? return .None
             let next_id = try { std.text.parse_u64(raw)? } catch { _ => return .None }
             if next_id == 0 || next_id > 9223372036854775807 {
                 return .None
@@ -494,6 +536,64 @@ fn row_stored(rs: bsqlite.RowSet, row: u64) -> Option<Stored> {
     })
 }
 
+enum InboxPage {
+    Pending,
+    WrongImport,
+    Rows(i64, bsqlite.RowSet),
+}
+
+// after_count is a no-op for RPCs; tests can commit from a second
+// connection at the exact boundary between these two queries.
+fn read_page(mut db: bsqlite.Database, recipient: str, limit: u64, source: Option<str>,
+             after_count: () -> () from { after_count } fails E) -> InboxPage
+    needs { std.sys.Fs } fails { bsqlite.Error, E }
+{
+    db.transaction(|mut tx: bsqlite.Database| -> InboxPage {
+        if !(schema_ready(mut tx)?) {
+            fail bsqlite.Error.Corrupt
+        }
+        if source is .Some(path) {
+            let done = meta_get(mut tx, "imported_from")? ?? return .Pending
+            if done != path {
+                return .WrongImport
+            }
+        }
+        let filtered = recipient.len() > 0
+        let count_rs = if filtered {
+            tx.query_params("SELECT COUNT(*) FROM messages WHERE recipient = ?",
+                [bsqlite.OwnedVal.text(recipient.clone())])?
+        } else {
+            tx.query("SELECT COUNT(*) FROM messages")?
+        }
+        let total = cell_i64(count_rs, 0, 0) ?? -1
+        if total < 0 {
+            fail bsqlite.Error.Corrupt
+        }
+        after_count()?
+        // Latest `limit` by id via the recipient index, reversed
+        // to ascending order by the response renderer.
+        let rows = if filtered {
+            tx.query_params(
+                "SELECT id, sender, recipient, subject, body, acked FROM messages WHERE recipient = ? ORDER BY id DESC LIMIT ?",
+                [bsqlite.OwnedVal.text(recipient.clone()),
+                 bsqlite.OwnedVal.Int(limit.to_i64())])?
+        } else {
+            tx.query_params(
+                "SELECT id, sender, recipient, subject, body, acked FROM messages ORDER BY id DESC LIMIT ?",
+                [bsqlite.OwnedVal.Int(limit.to_i64())])?
+        }
+        .Rows(total, rows)
+    })?
+}
+
+fn read_snapshot(recipient: str, limit: u64, source: Option<str>) -> InboxPage
+    needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error }
+{
+    let db = bsqlite.Database.open(data_path())?
+    defer bsqlite.Database.close(move db)
+    read_page(mut db, recipient, limit, source, || { () })?
+}
+
 fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
     needs { std.sys.Fs, std.sys.Env }
 {
@@ -509,11 +609,19 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
         }
     }
     let limit = opt_limit(args) ?? return rpc_error(id_raw, -32602, "invalid params: limit must be a non-negative integer")
-    // A pending import is applied (writer connection) before the
-    // read; afterwards reads are read-only and never mutate the
-    // database file. Missing database = empty mailbox.
-    if import_path() is .Some(_) {
-        let (code, opened) = open_writer()
+    let source = import_path()
+    let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    if !existed && source is .None {
+        return tool_result(id_raw, "{\"messages\":[],\"count\":0}", false)
+    }
+    let page: InboxPage = if existed {
+        try { read_snapshot(recipient.clone(), limit, source.clone())? }
+            catch { _ => return rpc_error(id_raw, -32603, "internal error: storage read failed") }
+    } else { .Pending }
+    // The read snapshot has been closed before escalating. A matching
+    // marker (even if the env stays set) never opens a writer.
+    if page is .Pending {
+        let (code, opened) = open_writer(existed)
         let wdb = match opened {
             .Some(db) => db,
             .None => return rpc_error(id_raw, -32603,
@@ -521,70 +629,18 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
                 else { "internal error: storage read failed" }),
         }
         bsqlite.Database.close(move wdb)
+        page = try { read_snapshot(recipient, limit, source)? }
+            catch { _ => return rpc_error(id_raw, -32603, "internal error: storage read failed") }
     }
-    let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    if !existed {
-        return tool_result(id_raw, "{\"messages\":[],\"count\":0}", false)
+    let .Rows(total, rows) = page else {
+        return rpc_error(id_raw, -32603, "internal error: storage import failed")
     }
-    let db = try { bsqlite.Database.open(data_path())? }
-        catch { _ => return rpc_error(id_raw, -32603, "internal error: storage read failed") }
-    // A present but schema-less database (0-byte fresh file) is an
-    // empty mailbox; a corrupt one already failed to open above.
-    let schema = try {
-        db.query_params(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?",
-            [bsqlite.OwnedVal.text("messages")])?
-    } catch { _ => {
-        bsqlite.Database.close(move db)
-        return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    } }
-    if (cell_i64(schema, 0, 0) ?? -1) == 0 {
-        bsqlite.Database.close(move db)
-        return tool_result(id_raw, "{\"messages\":[],\"count\":0}", false)
-    }
-    let filtered = recipient.len() > 0
-    let count_rs = try {
-        if filtered {
-            db.query_params("SELECT COUNT(*) FROM messages WHERE recipient = ?",
-                [bsqlite.OwnedVal.text(recipient.clone())])?
-        } else {
-            db.query("SELECT COUNT(*) FROM messages")?
-        }
-    } catch { _ => {
-        bsqlite.Database.close(move db)
-        return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    } }
-    let total = cell_i64(count_rs, 0, 0) ?? -1
-    if total < 0 {
-        bsqlite.Database.close(move db)
-        return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    }
-    // Latest `limit` by id via the recipient index, reversed back
-    // to ascending order; no deep OFFSET scan.
-    let rows = try {
-        if filtered {
-            db.query_params(
-                "SELECT id, sender, recipient, subject, body, acked FROM messages WHERE recipient = ? ORDER BY id DESC LIMIT ?",
-                [bsqlite.OwnedVal.text(recipient.clone()),
-                 bsqlite.OwnedVal.Int(limit.to_i64())])?
-        } else {
-            db.query_params(
-                "SELECT id, sender, recipient, subject, body, acked FROM messages ORDER BY id DESC LIMIT ?",
-                [bsqlite.OwnedVal.Int(limit.to_i64())])?
-        }
-    } catch { _ => {
-        bsqlite.Database.close(move db)
-        return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    } }
     let out = "{\"messages\":["
     let first = true
     let i = rows.len()
     while i > 0 {
         i -= 1
-        let m = row_stored(rows, i) ?? {
-            bsqlite.Database.close(move db)
-            return rpc_error(id_raw, -32603, "internal error: storage read failed")
-        }
+        let m = row_stored(rows, i) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
         if first {
             first = false
         } else {
@@ -592,7 +648,6 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
         }
         out.push(if summaries_only { summary_json(m) } else { msg_json(m) })
     }
-    bsqlite.Database.close(move db)
     out.push("],\"count\":")
     out.push(std.text.show(total.to_u64()))
     out.push("}")
@@ -620,7 +675,7 @@ fn tool_ack(id_raw: str, args: std.json.Cursor) -> str
     if !existed && import_path() is .None {
         return tool_result(id_raw, "{\"error\":\"message not found\",\"id\":${std.text.show(mid)},\"acked\":false}", true)
     }
-    let (code, opened) = open_writer()
+    let (code, opened) = open_writer(existed)
     let db = match opened {
         .Some(db) => db,
         .None => return rpc_error(id_raw, -32603,

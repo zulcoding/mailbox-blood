@@ -6,10 +6,14 @@ dummy data/tokens, and the containers were removed afterwards.
 
 ## What was measured
 
-| | Blood | Ours |
+All Blood results on this page are from the historical JSONL baseline
+(`b5d57ff`), not bsqlite. See [BENCH.md](BENCH.md) for the separate
+bsqlite measurements on GitHub Actions; the runs are not like-for-like.
+
+| | Blood (JSONL baseline) | Ours |
 |---|---|---|
 | Repo / commit | `zulcoding/mailbox-blood` `feat/json-sse-live` `b5d57ff` | `zulcoding/mailbox` main `26cb30db` (merge PR #32) |
-| Stack | Blood 0.0.24 (`#65b46083`), `pkg/http` Exchange + SseHub, hand-rolled JSON-RPC 2.0, pkg/bsqlite WAL (JSONL import-only) | Python 3.12 + FastMCP streamable HTTP + SQLite WAL (official `server/Dockerfile`) |
+| Stack | Blood 0.0.24 (`#65b46083`), `pkg/http` Exchange + SseHub, hand-rolled JSON-RPC 2.0, JSONL append/scan storage | Python 3.12 + FastMCP streamable HTTP + SQLite WAL (official `server/Dockerfile`) |
 | Auth in fixture | one dummy Bearer token | scoped dummy principals alice/bob, Bearer, `send_to` allowlist |
 | Session | stateless JSON-RPC per request | stateful MCP session, initialized once per connection and reused |
 | Fixture | 1000 seeded messages to bob, body 64 B | same seed via `post_message` API |
@@ -21,7 +25,7 @@ main has no landing page/icon/PWA. File attachments are in main (PR #7).
 
 ## Numbers (terukur, relative only — shared 2-core Oracle host)
 
-| op | Blood c1 p50/p99 | Ours c1 p50/p99 | Blood c10 p50/p99 | Ours c10 p50/p99 |
+| op | Blood JSONL c1 p50/p99 | Ours c1 p50/p99 | Blood JSONL c10 p50/p99 | Ours c10 p50/p99 |
 |---|---|---|---|---|
 | healthz | 0.104 / 0.224 ms | 0.467 / 1.059 ms | — | 3.132 / 11.726 ms |
 | post_message 64 B | **0.643 / 0.863 ms** (1522 rps) | 2.862 / 6.355 ms (306 rps) | **6.715 / 14.993 ms** (1305 rps) | 28.0–35.2 / 191–291 ms (233–294 rps) |
@@ -31,7 +35,7 @@ main has no landing page/icon/PWA. File attachments are in main (PR #7).
 | RSS idle / after bench | **2.2 / 4.0 MiB** | 50.6 / 60.6 MB | | |
 | startup → ready | **~29 ms** (process spawn → healthz) | 1.37 s (container start → ready; restart 1.83 s) | | |
 | restart persistence | PASS (acked msg readable) | PASS (4020 msgs before/after) | | |
-| storage | bsqlite WAL, indexed recipient/id, bound statements, transactional ids (BENCH.md) | SQLite WAL indexed; 6.19 MB @4020 msgs incl. uncheckpointed WAL | | |
+| storage | JSONL append/scan, no SQLite index | SQLite WAL indexed; 6.19 MB @4020 msgs incl. uncheckpointed WAL | | |
 
 Caveats: same-box loadgen on a shared host (loadavg ~0.1–2.1 during runs),
 so treat ratios as directional, not absolute. Both SSE timers start
@@ -64,7 +68,7 @@ latency is framework/auth/session framing/serialization.
 
 ## Verdict
 
-Blood wins every measured performance/footprint number: ~4.5× post and
+The JSONL-era Blood baseline wins the measured performance/footprint comparisons: ~4.5× post and
 ~2.7× read at c1, ~4–5× at c10 with far better p99, ~177× smaller
 artifact, ~20× less RSS, ~47× faster startup, faster SSE delivery. But
 this is a 4-tool kernel against a 15-tool product: ours spends its
@@ -75,9 +79,8 @@ agents. Neither side scales throughput at c10 today.
 ## What Blood still needs to replace the live mailbox (priority order)
 
 1. Per-principal auth + `send_to` allowlist + sender enforcement.
-2. Indexed storage landed via `pkg/bsqlite` (see BENCH.md); next is
-   persistent-connection admission cost (JSONL O(file) lost at tens of
-   thousands of messages).
+2. Indexed storage landed via `pkg/bsqlite` (see [BENCH.md](BENCH.md)).
+   Profile admission and measure a persistent connection in a controlled run.
 3. `command_id` dedupe, `get_message`, threading, ack batch/status.
 4. Real-client MCP transport/session compatibility (Dot/Gemini connectors).
 5. File attachments + signed webhook events.
