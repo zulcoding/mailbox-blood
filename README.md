@@ -43,7 +43,8 @@ JSON-RPC 2.0 semantics:
 - `-32601` method not found (only when the request has an id)
 - `-32602` invalid params (params/arguments not an object, missing/unknown
   tool, missing/wrong-typed required fields, negative/non-integer limit)
-- `-32603` internal error (storage write failure)
+- `-32603` internal error (storage read or write failure; torn/corrupt
+  data file fails closed on read and post)
 - Batch arrays: response array in request order; notifications inside a
   batch get no response entry; an all-notification batch is `202` no body
 - Notifications are defined by id absence only: executed, `202`, no
@@ -105,8 +106,9 @@ max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
 `regression.py` covers torn-tail rejection (ASCII and mid-UTF-8),
 missing-newline repair, ack-spacing id allocation, outer-whitespace
-records, SSE recipient decoding/absent-vs-empty/bare, and
-storage read/write failure `-32603`.
+records, SSE recipient decoding (value and key)/absent-vs-empty/bare/
+duplicate, and storage read failure plus write failure (append path)
+`-32603`.
 
 ## Bench 2026-12-27, measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)

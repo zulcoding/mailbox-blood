@@ -9,10 +9,13 @@ Spawns disposable instances on loopback ports with crafted data files
   3. restored {"ack" : 1} spacing: next post id != 1, acked=false
   4. SSE ?recipient=Bob%20Smith matches "Bob Smith", not "Bob%20Smith";
      ?recipient= (empty) -> 400; absent -> global stream
-  5. storage write failure (data path is a directory) -> -32603
+  5. storage write failure (data file under nonexistent parent, reaches
+     append) -> -32603 "storage write failed"; read failure -> -32603
   6. torn tail mid-UTF-8: post/read fail -32603, no id reuse, file intact
   7. valid record with outer whitespace: readable, id reserved
   8. SSE bare ?recipient (no =) -> 400, never global
+  9. SSE encoded key ?recip%69ent= routes as filter; duplicate
+     recipient filters -> 400, never global/first-wins
 """
 import http.client
 import json
@@ -187,11 +190,22 @@ check("sse absent filter is global",
       status == 200 and "global-event" in events, repr(events[:200]))
 srv.stop()
 
-# 5. storage write failure -> -32603 (data path is a directory)
+# 5. storage failures -> -32603, read and write paths separately.
+# Write: data file under a nonexistent parent reads as empty, so the
+# post reaches the append and fails there ("storage write failed").
+srv = Server(os.path.join(tempfile.mkdtemp(), "nope", "data.jsonl"))
+resp, posted = srv.post(subject="nowhere")
+check("storage write failure -32603",
+      resp.get("error", {}).get("code") == -32603 and posted is None
+      and "write" in resp.get("error", {}).get("message", ""),
+      json.dumps(resp)[:160])
+srv.stop()
+# Read: data path is a directory, read_all fails before any append.
 srv = Server(tempfile.mkdtemp())
 resp, posted = srv.post(subject="nowhere")
-check("storage failure -32603",
-      resp.get("error", {}).get("code") == -32603 and posted is None,
+check("storage read failure -32603",
+      resp.get("error", {}).get("code") == -32603 and posted is None
+      and "read" in resp.get("error", {}).get("message", ""),
       json.dumps(resp)[:160])
 srv.stop()
 
@@ -229,6 +243,23 @@ status, _ = srv.sse_status_and_events("/events?recipient", [])
 check("sse bare recipient 400", status == 400, str(status))
 status, _ = srv.sse_status_and_events("/events?x=1&recipient", [])
 check("sse bare recipient among params 400", status == 400, str(status))
+srv.stop()
+
+# 9. encoded recipient key routes as filter; duplicates -> 400
+path = with_data("")
+srv = Server(path)
+status, events = srv.sse_status_and_events(
+    "/events?recip%69ent=Bob%20Smith",
+    [("carol", "carol-event"), ("Bob Smith", "bob-event")])
+check("sse encoded key recip%69ent filters",
+      status == 200 and "bob-event" in events
+      and "carol-event" not in events, repr(events[:300]))
+status, _ = srv.sse_status_and_events(
+    "/events?recipient=bob&recipient=carol", [])
+check("sse duplicate recipient 400", status == 400, str(status))
+status, _ = srv.sse_status_and_events(
+    "/events?recipient=bob&recip%69ent=carol", [])
+check("sse duplicate encoded recipient 400", status == 400, str(status))
 srv.stop()
 
 print("RESULT", "FAIL " + ",".join(FAILURES) if FAILURES else "ALL PASS")

@@ -583,25 +583,55 @@ fn url_decode(raw: str) -> Option<str> {
 }
 
 // (present, valid, value): absent filter = global stream; present but
-// empty or undecodable = invalid (400), never silently global.
+// bare/empty/undecodable/duplicate = invalid (400), never silently
+// global. Keys are percent-decoded before matching, so an encoded key
+// (recip%69ent=...) is still recognised as the recipient filter.
 fn query_recipient(req: http.Request) -> (bool, bool, str) {
-    let q = try { std.text.from_utf8_slice(req.query())? } catch { _ => return (false, false, "") }
+    let q = try { std.text.from_utf8_slice(req.query())? } catch { _ => return (true, false, "") }
+    let seen: u64 = 0
+    let value = ""
     for part in q.split("&") {
-        if part == "recipient" {
+        if part.len() == 0 {
+            continue
+        }
+        let eq: i64 = -1
+        let i: u64 = 0
+        while i < part.len() {
+            if part.byte(i) == 61 {
+                eq = i.to_i64()
+                break
+            }
+            i += 1
+        }
+        let key_raw = if eq >= 0 { part[0..eq.to_u64()].clone() } else { part.clone() }
+        let key = match url_decode(key_raw) {
+            .Some(k) => k,
+            .None => return (true, false, ""),
+        }
+        if key != "recipient" {
+            continue
+        }
+        seen += 1
+        if seen > 1 || eq < 0 {
             return (true, false, "")
         }
-        if part.starts_with("recipient=") {
-            let raw = part[10..part.len()].clone()
-            if raw.len() == 0 {
-                return (true, false, "")
-            }
-            match url_decode(raw) {
-                .Some(v) => return (true, v.len() > 0, v),
-                .None => return (true, false, ""),
-            }
+        let raw = part[(eq + 1).to_u64()..part.len()].clone()
+        if raw.len() == 0 {
+            return (true, false, "")
+        }
+        match url_decode(raw) {
+            .Some(v) => value = v,
+            .None => return (true, false, ""),
+        }
+        if value.len() == 0 {
+            return (true, false, "")
         }
     }
-    (false, true, "")
+    if seen == 0 {
+        (false, true, "")
+    } else {
+        (true, true, value)
+    }
 }
 
 layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } {
