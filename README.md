@@ -6,22 +6,48 @@ The live mailbox stays on Bun (mailbox.rizeva.my.id); this never touches it.
 
 ## What it does
 
-MCP over HTTP (JSON-RPC 2.0, hand-rolled on `pkg/http` `http.App`):
+MCP over HTTP (JSON-RPC 2.0, hand-rolled on `pkg/http` `http.Exchange` +
+`http.SseHub.Memory`):
 
 - `GET /healthz` — no auth
 - `POST /mcp` — Bearer auth (`MAILBOX_BLOOD_TOKEN`, default `dummy-token`);
-  methods `initialize`, `notifications/initialized`, `ping`, `tools/list`,
-  `tools/call` with tools:
-  - `post_message(sender, recipient, subject, body)` → stored message with id
-  - `read_inbox(recipient, limit=20)` → latest messages + total count
-  - `list(recipient?, limit=20)` → summaries (id/sender/recipient/subject)
-- `GET /events` — Bearer auth; one SSE-formatted event with the latest
-  message (`text/event-stream`). Buffered single event, **not** a live stream
-  (see gaps).
+  methods `initialize`, `ping`, `tools/list`, `tools/call`,
+  `notifications/*`; tools:
+  - `post_message(sender, recipient, subject, body)` → stored message
+    `{id,sender,recipient,subject,body,acked:false}`; publishes SSE event
+  - `read_inbox(recipient, limit=20)` → latest messages (with `acked`)
+    + total count
+  - `list(recipient?, limit=20)` → summaries (id/sender/recipient/subject/acked)
+  - `ack_message(id)` → `{id,acked:true}` (idempotent, `already:true` on
+    repeat; unknown id → tool `isError`); publishes SSE `ack` event
+- `GET /events` — Bearer auth; **live** SSE stream (`Outcome.Sse` +
+  `SseHub` subscribe/publish). Optional `?recipient=<name>` subscribes to
+  that inbox only; without it, all messages + acks. Heartbeat comment
+  (`: keepalive`) every `MAILBOX_BLOOD_HEARTBEAT_MS` (default 15000).
+  Disconnect cleanup via `Exchange.on_close` → `SseHub.unsubscribe_all`
+  (the runtime also unsubscribes closed streams).
+
+JSON-RPC 2.0 semantics:
+
+- `-32700` parse error (non-JSON body, empty body, trailing data), id `null`
+- `-32600` invalid request (`jsonrpc != "2.0"`, missing/non-string method,
+  id not string/number/null, empty batch, non-object batch element)
+- `-32601` method not found (only when the request has an id)
+- `-32602` invalid params (params/arguments not an object, missing/unknown
+  tool, missing/wrong-typed required fields, negative/non-integer limit)
+- `-32603` internal error (storage write failure)
+- Batch arrays: response array in request order; notifications inside a
+  batch get no response entry; an all-notification batch is `202` no body
+- Notifications (no `id`, or `notifications/*`): executed, `202`, no body —
+  including unknown-method notifications. Structurally invalid requests
+  still get `-32600` even without id (JSON-RPC 2.0 batch example)
+- `id` string/number/null preserved exactly (raw JSON echoed)
 
 Storage: append-only JSONL file (`MAILBOX_BLOOD_DATA`, default
 `mailbox.jsonl`), re-read on every request, so restart persistence is free.
-Port is fixed at 18110 in this spike.
+Ack appends a `{"ack":<id>}` record; read/list merge it into `acked`.
+Ids are `max(id)+1` (last message line; ids append in increasing order).
+Port via `MAILBOX_BLOOD_PORT` (default 18110).
 
 ## Build (verified Oracle arm64, Ubuntu 24.04 container, clang 18)
 
@@ -33,47 +59,65 @@ MAILBOX_BLOOD_TOKEN=dummy-token ./mailbox-blood
 python3 smoke_bench.py http://127.0.0.1:18110 dummy-token 1000
 ```
 
-Binary 919,744 B (0.88 MiB, already stripped), RSS 2,816 KiB after bench.
+Binary 1,116,352 B (1.06 MiB, already stripped; was 0.88 MiB before
+Exchange/SseHub), RSS 2,220 KiB idle, 4,116 KiB after bench,
+startup-to-healthz ~29 ms including process spawn + poll.
 
 ## Smoke (2026-12-27, Oracle arm64 container loopback)
 
-All pass: healthz 200, unauthenticated `/mcp` 401, `initialize`,
-`tools/list` = `[post_message, read_inbox, list]`, post alice→bob then
-`read_inbox bob` returns it (roundtrip), `list` summary, `/events` SSE frame,
-and after kill+restart the message is still readable (JSONL persistence).
+`smoke_bench.py` asserts ~55 cases, all pass: healthz, 401s, initialize,
+ping, tools/list (4 tools), post→read→list with `acked:false`, ack →
+`acked:true` in read+list, ack idempotent + not-found `isError`, every
+JSON-RPC error code above (14 invalid-params shapes), id preservation
+(string/number/null), notifications (202, side effect stored), mixed and
+all-notification batches, live SSE (subscribe → post from another
+connection → event; ack event; `: keepalive` heartbeat at 1 s test
+interval; `?recipient=` filter both ways; disconnect then post OK), and
+after kill+restart the smoke message is still readable with `acked:true`
+(`--persist-check`).
 
-## Bench 2026-12-27 (c1 keep-alive, n=1000, Python loadgen same container)
+SSE post→event latency (10 posts, same container): median 0.54 ms,
+max 1.10 ms.
 
-| op | p50 | p99 | mean | rps |
-|---|---|---|---|---|
-| healthz (fixture baseline) | 0.140ms | 0.216ms | 0.147ms | — |
-| post_message (append JSONL) | 0.341ms | 1.036ms | 0.368ms | 2713 |
-| read_inbox limit=5 (parses 1001-line file) | 0.765ms | 1.016ms | 0.779ms | 1281 |
+## Bench 2026-12-27 (fixture: 1000 seeded messages to bob, body 64 B;
+read/list limit=5 run before post bench; Python loadgen same container)
 
-Caveats: single client, same-box loadgen, 1-core Oracle host shared with
-other containers — relative numbers only. First version rewrote the whole
-JSONL file per post: p50 4.422ms; switching to `Fs.open(.Append)` gave
-0.341ms (13x). `read_inbox` is O(file) per call by design in this spike.
+| op | c1 p50 | c1 p99 | c1 rps | c10 p50 | c10 p99 | c10 rps |
+|---|---|---|---|---|---|---|
+| healthz | 0.104ms | 0.224ms | 8579 | — | — | — |
+| read_inbox limit=5 | 1.098ms | 1.506ms | 896 | 8.078ms | 18.361ms | 1073 |
+| list limit=5 | 1.096ms | 1.418ms | 893 | 8.034ms | 16.401ms | 1104 |
+| post_message body64 | 0.643ms | 0.863ms | 1522 | 6.715ms | 14.993ms | 1305 |
+
+n=1000 per cell; a repeat run reproduced every p50 within ~2%.
+Caveats: same-box loadgen, shared Oracle host (other
+bench containers running, load ~0.1–1.6) — relative numbers only.
+`Exchange.handle` runs on the reactor thread (`WorkerLane.None`), so c10
+latency ≈ 10× c1 with flat rps: the handler is serialized. Read/list are
+O(file) per call (parse id/recipient per line, extract fields only for
+the returned tail); post re-reads the file for the last id + appends.
+
+Previous slice (buffered SSE, 3 tools, no fixture): post c1 p50 0.341ms,
+read p50 0.765ms on a ~1001-line file the bench itself had written.
 
 ## Gaps found
 
 - **`pkg/mcp` exists but is stdio-only**: `mcp.Session` state machine +
   `mcp.stdio.Runner`; no HTTP transport in the 0.0.24 signatures, so the
-  JSON-RPC layer here is hand-rolled (~200 lines total program).
+  JSON-RPC layer here is hand-rolled.
 - **`pkg/bsqlite` exists** (`bsqlite.Database.open/open_rw`, prepare/bind/
   step) but was not tried; JSONL was enough for the spike. Next slice if
-  storage matters.
-- **True SSE streaming needs the Exchange API**: `http.App` handlers return
-  a buffered `Response`. Live push requires `http.serve_exchange` with
-  `Exchange`/`SseHub`/`WorkerLane`/`PipeLane` layers and `Outcome.Sse`
-  (same family as the upstream llm-gateway example), not tried here.
+  storage matters — read/post are O(file) today.
+- **Handler serialization**: `BodyPlan.Worker` + `WorkerPool` could
+  parallelize `handle`, but storage appends/id allocation would need a
+  mutex (and reads a shared cache or RwLock) to stay correct; not tried.
 - No TLS (unaudited in Blood anyway), no per-principal auth (one dummy
-  token), no dedupe/ack/threading, ids are line counts, port not
-  env-configurable yet.
-- Rootless Podman port publish (`127.0.0.1:18110`) was not reachable from
-  the Oracle host during the spike; smoke/bench ran on container loopback.
+  token), no dedupe/threading, `limit` clamped at 10000.
+- Rootless Podman port publish was not reachable from the Oracle host in
+  the first spike; smoke/bench run on container loopback.
 
 ## Next slices
 
-Exchange/SseHub live `/events`, `pkg/bsqlite` storage, per-principal tokens,
-env port, `pkg/mcp` Session reuse if an HTTP transport lands upstream.
+`pkg/bsqlite` storage, WorkerPool parallel handlers with storage locking,
+per-principal tokens, `pkg/mcp` Session reuse if an HTTP transport lands
+upstream.
