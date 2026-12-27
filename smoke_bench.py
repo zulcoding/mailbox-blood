@@ -87,11 +87,12 @@ def rpc(c, method, params=None, rid=1, omit_id=False):
     return status, strict_loads(data) if data else None
 
 
-def tool_shape_ok(resp, rid=1):
+def tool_shape_ok(resp, rid=1, expect_is_error=False):
     """Complete tool content shape this server emits: exact
-    envelope, result exactly {content, isError} with isError a
-    bool, content exactly one {type: "text", text: str} item.
-    An appended null item or image-typed block fails."""
+    envelope, result exactly {content, isError} with isError
+    EXACTLY expect_is_error (positive calls must be False -- an
+    ACK reporting isError:true is a client-visible failure, not
+    success), content exactly one {type: "text", text: str}."""
     if not isinstance(resp, dict) \
             or set(resp) != {"jsonrpc", "id", "result"} \
             or resp.get("jsonrpc") != "2.0" or resp.get("id") != rid \
@@ -110,9 +111,9 @@ def tool_shape_ok(resp, rid=1):
             and isinstance(content[0].get("text"), str))
 
 
-def tool(c, name, args, rid=1):
+def tool(c, name, args, rid=1, expect_is_error=False):
     status, resp = rpc(c, "tools/call", {"name": name, "arguments": args}, rid)
-    assert status == 200 and tool_shape_ok(resp, rid), (status, resp)
+    assert status == 200 and tool_shape_ok(resp, rid, expect_is_error), (status, resp)
     text = resp["result"]["content"][0]["text"]
     return status, resp, strict_loads(text)
 
@@ -187,18 +188,27 @@ def smoke():
     status, resp = rpc(c, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                         "clientInfo": {"name": "smoke", "version": "0"}})
     check("initialize exact envelope", status == 200
-          and set(resp) == {"jsonrpc", "id", "result"} and resp["id"] == 1
+          and set(resp) == {"jsonrpc", "id", "result"}
+          and resp["jsonrpc"] == "2.0"
+          and type(resp["id"]) is int and resp["id"] == 1
+          and set(resp["result"]) == {"protocolVersion",
+                                      "capabilities", "serverInfo"}
           and resp["result"]["protocolVersion"] == "2024-11-05"
-          and isinstance(resp["result"]["capabilities"].get("tools"), dict)
+          and resp["result"]["capabilities"] == {
+              "tools": {"listChanged": False}}
+          and set(resp["result"]["serverInfo"]) == {"name", "version"}
           and resp["result"]["serverInfo"]["name"] == "mailbox-blood"
-          and isinstance(resp["result"]["serverInfo"]["version"], str))
+          and isinstance(resp["result"]["serverInfo"]["version"], str)
+          and resp["result"]["serverInfo"]["version"] != "")
     status, resp = rpc(c, "ping", rid="ping-1")
     check("ping id string preserved exact", status == 200
           and resp == {"jsonrpc": "2.0", "id": "ping-1", "result": {}})
     status, resp = rpc(c, "tools/list")
     names = [t["name"] for t in resp["result"]["tools"]]
     check("tools/list exact envelope/tool keys", status == 200
-          and set(resp) == {"jsonrpc", "id", "result"} and resp["id"] == 1
+          and set(resp) == {"jsonrpc", "id", "result"}
+          and resp["jsonrpc"] == "2.0"
+          and type(resp["id"]) is int and resp["id"] == 1
           and set(resp["result"]) == {"tools"}
           and all(set(t) == {"name", "description", "inputSchema"}
                   for t in resp["result"]["tools"])
@@ -226,7 +236,7 @@ def smoke():
     check("list acked=true after ack", len(mine) == 1 and mine[0]["acked"] is True)
     _, _, again = tool(c, "ack_message", {"id": mid})
     check("ack idempotent", again.get("already") is True and again["acked"] is True, json.dumps(again))
-    _, resp, missing = tool(c, "ack_message", {"id": 999999999})
+    _, resp, missing = tool(c, "ack_message", {"id": 999999999}, expect_is_error=True)
     check("ack not found isError", resp["result"]["isError"] is True and missing["acked"] is False)
 
     # ---- JSON-RPC errors ----

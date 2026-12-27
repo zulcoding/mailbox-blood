@@ -111,7 +111,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 130
+EXPECTED_CHECKS = 131
 
 
 def free_port():
@@ -519,6 +519,17 @@ def ping_usable(srv, sid, version="2025-06-18", rid=9):
             and ping_result_ok(decode_json(data), rid))
 
 
+def inbox_payload_ok(inbox):
+    """Exact read_inbox/list payload envelope: exactly
+    {messages, count}, messages a list, count an int (not bool)
+    equal to len(messages). A wrong/typed count cannot confirm."""
+    return (isinstance(inbox, dict)
+            and set(inbox) == {"messages", "count"}
+            and isinstance(inbox.get("messages"), list)
+            and type(inbox.get("count")) is int
+            and inbox["count"] == len(inbox["messages"]))
+
+
 def initialize_reply_ok(status, headers, data, rid, negotiated,
                         before=None):
     """Exact successful-initialize assertion: mutually exclusive
@@ -537,10 +548,16 @@ def initialize_reply_ok(status, headers, data, rid, negotiated,
     server_info = result.get("serverInfo")
     sid = headers.get("mcp-session-id", "")
     return (json_media_ok(headers)
+            and set(result) == {"protocolVersion", "capabilities",
+                                "serverInfo"}
             and result.get("protocolVersion") == negotiated
             and isinstance(capabilities, dict)
+            and set(capabilities) == {"tools"}
             and isinstance(capabilities.get("tools"), dict)
+            and set(capabilities["tools"]) == {"listChanged"}
+            and capabilities["tools"].get("listChanged") is False
             and isinstance(server_info, dict)
+            and set(server_info) == {"name", "version"}
             and server_info.get("name") == "mailbox-blood"
             and type(server_info.get("version")) is str
             and server_info["version"] != ""
@@ -1411,7 +1428,15 @@ check("harness exact initialize envelopes reject result+error, "
           200, _init_h,
           json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
               "protocolVersion": "2025-06-18",
-              "capabilities": {"tools": {}},
+              "capabilities": {"tools": {"listChanged": False}},
+              "serverInfo": {"name": "mailbox-blood",
+                             "version": "0"}}}),
+          1, "2025-06-18", set())
+      and not initialize_reply_ok(
+          200, _init_h,
+          json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+              "protocolVersion": "2025-06-18",
+              "capabilities": {"tools": {"listChanged": "false"}},
               "serverInfo": {"name": "mailbox-blood",
                              "version": "0"}}}),
           1, "2025-06-18", set()))
@@ -1465,17 +1490,21 @@ check("harness tools/list exact body rejects duplicate id, "
       "extra tool, altered schema",
       tools_list_ok(_tools_ok, 1)
       and not tools_list_ok(decode_json(
-          '{"jsonrpc":"2.0","id":9,"id":1,"result":{"tools":[]}}'), 1)
+          '{"jsonrpc":"2.0","id":9,"id":1,"result":{"tools":' + json.dumps(EXPECTED_TOOLS) + '}}'), 1)
       and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
           "tools": EXPECTED_TOOLS + [EXPECTED_TOOLS[0]]}}, 1)
       and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
-          "tools": [dict(EXPECTED_TOOLS[0], description="x")]
+          "tools": [dict(EXPECTED_TOOLS[0], inputSchema=dict(EXPECTED_TOOLS[0]["inputSchema"], type="array"))]
           + EXPECTED_TOOLS[1:]}}, 1)
       and not tools_list_ok({"jsonrpc": "2.0", "id": 1,
                              "result": {}}, 1))
 _tool_ok = {"jsonrpc": "2.0", "id": 1, "result": {
     "isError": False,
     "content": [{"type": "text", "text": "{}"}]}}
+check("harness inbox payload exact count rejects wrong/typed count",
+      inbox_payload_ok({"messages": [], "count": 0})
+      and not inbox_payload_ok({"messages": [], "count": 1})
+      and not inbox_payload_ok({"messages": [], "count": True}))
 check("harness tool content exact shape rejects null item, "
       "image type, extra members",
       tool_result_ok(_tool_ok)

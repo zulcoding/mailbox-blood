@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (130 checks) and `compat_probe.py` (351 checks). Performance numbers below are Oracle arm64.
+`regression.py` (131 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -166,7 +166,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (130 checks) covers torn-tail rejection (ASCII and
+`regression.py` (131 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
@@ -216,8 +216,8 @@ recovery confirming-read HTTP 200 +
 byte-identical message file,
 independent assertion floor; CI runs both suites
 under `pipefail` so a failed test process cannot pass via `tee`).
-`compat_probe.py` binary mode is 351 checks (132 default + 132
-strict + 19 harness + 8 occupied-port identity incl. delayed child,
+`compat_probe.py` binary mode is 352 checks (132 default + 132
+strict + 20 harness + 8 occupied-port identity incl. delayed child,
 first-response protocol-failure no-retry,
 token-bound replacement, KeyboardInterrupt startup and SIGINT
 before Popen returns + 10 restart

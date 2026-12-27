@@ -71,7 +71,7 @@ CHECKS = [0]
 # run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
 # exact RESULT line). Update deliberately when adding checks.
 EXPECTED_PROBE_CHECKS = 132
-EXPECTED_TOTAL_CHECKS = 351
+EXPECTED_TOTAL_CHECKS = 352
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -453,6 +453,17 @@ def message_record_ok(record, sender, recipient, subject, body):
             and record.get("acked") is False)
 
 
+def inbox_payload_ok(inbox):
+    """Exact read_inbox/list payload envelope: exactly
+    {messages, count}, messages a list, count an int (not bool)
+    equal to len(messages). A wrong/typed count cannot confirm."""
+    return (isinstance(inbox, dict)
+            and set(inbox) == {"messages", "count"}
+            and isinstance(inbox.get("messages"), list)
+            and type(inbox.get("count")) is int
+            and inbox["count"] == len(inbox["messages"]))
+
+
 def initialize_reply_ok(status, headers, resp, rid, negotiated,
                         before=None):
     """Exact successful-initialize assertion: status, mutually
@@ -472,10 +483,16 @@ def initialize_reply_ok(status, headers, resp, rid, negotiated,
     server_info = result.get("serverInfo")
     sid = headers.get("mcp-session-id", "")
     return (json_media_ok(headers)
+            and set(result) == {"protocolVersion", "capabilities",
+                                "serverInfo"}
             and result.get("protocolVersion") == negotiated
             and isinstance(capabilities, dict)
+            and set(capabilities) == {"tools"}
             and isinstance(capabilities.get("tools"), dict)
+            and set(capabilities["tools"]) == {"listChanged"}
+            and capabilities["tools"].get("listChanged") is False
             and isinstance(server_info, dict)
+            and set(server_info) == {"name", "version"}
             and server_info.get("name") == "mailbox-blood"
             and type(server_info.get("version")) is str
             and server_info["version"] != ""
@@ -843,6 +860,7 @@ def probe(cli, strict=False, history_complete=True):
           and tool_result_ok(resp)
           and status_r == 200 and json_media_ok(h_read)
           and tool_result_ok(resp_r)
+          and inbox_payload_ok(inbox)
           and message_record_ok(posted, "probe", "bob",
                                 subject, body_text)
           and len(in_bob) == 1
@@ -1914,7 +1932,8 @@ def persistence_probe(binary):
               "in bob inbox",
               status == 200 and json_media_ok(h_read)
               and tool_result_ok(resp)
-              and message_record_ok(posted, "probe", "bob",
+              and inbox_payload_ok(inbox)
+          and message_record_ok(posted, "probe", "bob",
                                     subject, body_text)
               and len(in_bob) == 1
               and message_record_ok(in_bob[0], "probe", "bob",
@@ -2677,11 +2696,11 @@ def harness_probe():
           "extra tool, altered schema",
           tools_list_ok(_tools_ok, 1)
           and not tools_list_ok(decode_json(
-              '{"jsonrpc":"2.0","id":9,"id":1,"result":{"tools":[]}}'), 1)
+              '{"jsonrpc":"2.0","id":9,"id":1,"result":{"tools":' + json.dumps(EXPECTED_TOOLS) + '}}'), 1)
           and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
               "tools": EXPECTED_TOOLS + [EXPECTED_TOOLS[0]]}}, 1)
           and not tools_list_ok({"jsonrpc": "2.0", "id": 1, "result": {
-              "tools": [dict(EXPECTED_TOOLS[0], description="x")]
+              "tools": [dict(EXPECTED_TOOLS[0], inputSchema=dict(EXPECTED_TOOLS[0]["inputSchema"], type="array"))]
               + EXPECTED_TOOLS[1:]}}, 1)
           and not tools_list_ok({"jsonrpc": "2.0", "id": 1,
                                  "result": {}}, 1))
@@ -2755,7 +2774,22 @@ def harness_probe():
               1, "2025-06-18", set())
           and not initialize_reply_ok(
               200, _init_h, _init_resp, 1, "2025-06-18",
-              {"mb-" + "a" * 32}))
+              {"mb-" + "a" * 32})
+          and not initialize_reply_ok(
+              200, _init_h,
+              {"jsonrpc": "2.0", "id": 1, "result": {
+                  "protocolVersion": "2025-06-18",
+                  "capabilities": {"tools": {"listChanged": "false"}},
+                  "serverInfo": {"name": "mailbox-blood",
+                                 "version": "0"}}},
+              1, "2025-06-18", set()))
+    check("[harness] inbox payload exact count rejects wrong/"
+          "typed count, extra members",
+          inbox_payload_ok({"messages": [], "count": 0})
+          and not inbox_payload_ok({"messages": [], "count": 1})
+          and not inbox_payload_ok({"messages": [], "count": True})
+          and not inbox_payload_ok({"messages": [], "count": 0,
+                                    "extra": 1}))
     check("[harness] type-confused inbox record fails exact "
           "record assertion",
           message_record_ok(

@@ -207,14 +207,14 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **351 checks** at this head (132 default + 132
-strict + 19 harness self-tests + 8 occupied-port identity + 10
+Binary mode is **352 checks** at this head (132 default + 132
+strict + 20 harness self-tests + 8 occupied-port identity + 10
 restart persistence + 22 session-store
 failure/corruption/inconsistent-history/batch + 3 opaque-Origin
 allowlist-override + 24
 URL-mode validation/token/replacement + 1 assertion floor; the
 probe prints its own exact count,
-`RESULT ALL PASS (351 checks)`, and literal floor constants
+`RESULT ALL PASS (352 checks)`, and literal floor constants
 (`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
 the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any

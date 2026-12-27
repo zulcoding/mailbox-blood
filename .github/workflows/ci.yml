@@ -50,16 +50,16 @@ jobs:
           sleep 1
           python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
           kill "$(cat /tmp/mb.pid)"
-      - name: Regression 130 checks (torn tail, ack spacing, SSE decode, -32603, compat, PR2 headers)
+      - name: Regression 131 checks (torn tail, ack spacing, SSE decode, -32603, compat, PR2 headers)
         run: |
           set -o pipefail
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          grep -q "^RESULT ALL PASS (130 checks)$" /tmp/regression.out
-      - name: MCP compat probe 351 checks (simulator, dummy loopback; not a real client)
+          grep -q "^RESULT ALL PASS (131 checks)$" /tmp/regression.out
+      - name: MCP compat probe 352 checks (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail
           python3 compat_probe.py ./mailbox-blood | tee /tmp/compat.out
-          grep -q "^RESULT ALL PASS (351 checks)$" /tmp/compat.out
+          grep -q "^RESULT ALL PASS (352 checks)$" /tmp/compat.out
       - name: Required files + pins
         run: |
           for f in main.blood package.blood README.md COMPARE.md COMPAT.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py; do
