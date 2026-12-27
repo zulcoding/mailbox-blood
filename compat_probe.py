@@ -22,7 +22,8 @@ Usage:
                                            (incl. delayed child) +
                                            restart persistence +
                                            session-store failure +
-                                           URL-mode validation/token)
+                                           URL-mode validation/token/
+                                           replacement + assertion floor)
   compat_probe.py http://127.0.0.1:PORT [token]
                                            probe an already-running
                                            DUMMY instance (strict-mode
@@ -50,12 +51,20 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import urllib.parse
 
 TOKEN = "dummy-token"
 FAILURES = []
 CHECKS = [0]
+
+# Independent assertion floor: literal expected counts, NOT derived
+# from the run being checked. Removing a shared probe() assertion
+# drops the URL sub-run below EXPECTED_PROBE_CHECKS and the binary
+# run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
+# exact RESULT line). Update deliberately when adding checks.
+EXPECTED_PROBE_CHECKS = 120
+EXPECTED_TOTAL_CHECKS = 295
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -136,17 +145,19 @@ def valid_sid(sid):
 class Client:
     """One simulated MCP client endpoint (headers set per call)."""
 
-    def __init__(self, port, token=TOKEN):
+    def __init__(self, port, token=TOKEN, issued=None):
         self.port = port
         self.token = token
-        # Every session id this client has ever been issued, so
-        # freshness assertions compare against the complete set,
-        # not just the one value being replaced.
-        self.issued = []
+        # Every session id issued against this store, so freshness
+        # assertions compare against the complete set, not just the
+        # one value being replaced. Callers sharing a store (spawn,
+        # restart, later clients) pass ONE set in, so startup
+        # identity ids are part of the same history.
+        self.issued = issued if issued is not None else set()
 
     def _note_issued(self, headers):
         for sid in headers.all("mcp-session-id"):
-            self.issued.append(sid)
+            self.issued.add(sid)
 
     def call(self, method, path="/mcp", body=None, headers=None,
              token="default", raw_body=None):
@@ -382,6 +393,16 @@ def probe(cli, strict=False):
                               headers={"Mcp-Session-Id": sid})
     check(f"[{tag}] absent protocol header allowed (assume 2025-03-26)",
           status == 200, str(status))
+    # Live-id initialize is NOT exempt from the mismatch check:
+    # same headers that 400 on tools/list must 400 here, issuing
+    # nothing; a matching header still re-issues fresh.
+    status, hm, _ = cli.initialize("2025-06-18", headers={
+        "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-03-26"})
+    check(f"[{tag}] initialize live id + protocol mismatch 400, "
+          "none issued",
+          status == 400 and "mcp-session-id" not in hm, str(status))
+    initialize_fresh("initialize live id + matching protocol header",
+                     "2025-06-18", headers=session_headers(sid))
     status, _, resp = cli.rpc("tools/list",
                               headers=session_headers(sid26, "2025-03-26"))
     check(f"[{tag}] 2025-03-26 session + matching header ok",
@@ -818,12 +839,16 @@ class Spawned:
     Inherited MAILBOX_BLOOD_REQUIRE_SESSION / _ALLOWED_ORIGINS are
     cleared and the mode is set explicitly for both children, so
     a strict shell env cannot turn the "default" instance strict.
-    Live instances are registered for atexit cleanup, so an
-    exception mid-section cannot orphan a spawned server.
+    Live instances are registered for atexit cleanup BEFORE the
+    child starts, so an exception -- KeyboardInterrupt included --
+    mid-startup or mid-section cannot orphan a spawned server.
+    Every session id issued against this store (startup identity
+    checks included, across restarts) lands in self.issued_ids;
+    pass that set to Clients so freshness checks see all of them.
     """
 
     def __init__(self, binary, strict=False, data=None, extra_env=None,
-                 token=None):
+                 token=None, port=None):
         self.binary = binary
         self.strict = strict
         self.extra_env = extra_env or {}
@@ -836,13 +861,21 @@ class Spawned:
         self.data = data
         self.proc = None
         self.port = None
+        self.forced_port = port
+        self.issued_ids = set()
+        self.issued_duplicates = []
+        # Register before starting: a KeyboardInterrupt during
+        # _start must still find this instance in the atexit set,
+        # and the except path below kills/waits the child itself.
+        _LIVE_SPAWNED.add(self)
         try:
             self._start()
-        except Exception:
+        except BaseException:
+            self._kill()
+            _LIVE_SPAWNED.discard(self)
             if self.owns_data:
                 self._unlink()
             raise
-        _LIVE_SPAWNED.add(self)
 
     def _unlink(self):
         for path in (self.data, self.data + ".sessions"):
@@ -857,7 +890,7 @@ class Spawned:
     def _start(self):
         last_err = None
         for _attempt in range(5):
-            self.port = free_port()
+            self.port = self.forced_port or free_port()
             env = dict(os.environ)
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
@@ -878,9 +911,11 @@ class Spawned:
             try:
                 self._wait_identity()
                 return
-            except Exception as err:  # bind race / wrong instance / dead child
-                last_err = err
+            except BaseException as err:  # bind race / dead child / Ctrl-C
                 self._kill()
+                if not isinstance(err, Exception):
+                    raise  # KeyboardInterrupt/SystemExit: no retry
+                last_err = err
         raise RuntimeError(f"could not spawn own instance: {last_err}")
 
     def _wait_identity(self):
@@ -905,7 +940,7 @@ class Spawned:
                     "(no request was sent)")
             time.sleep(0.02)
         # Phase 2: our own instance answers /healthz (non-mutating).
-        cli = Client(self.port, self.token)
+        cli = Client(self.port, self.token, issued=self.issued_ids)
         deadline = time.time() + 10
         while True:
             if self.proc.poll() is not None:
@@ -931,10 +966,16 @@ class Spawned:
         # state-changing request, then identity via own .sessions.
         if not _owns_listener(self.proc, self.port):
             raise RuntimeError("listener ownership lost before initialize")
+        before = set(self.issued_ids)
         status, h, _ = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
-        if status != 200 or not sid:
-            raise RuntimeError(f"identity initialize {status}")
+        if status != 200 or not valid_sid(sid):
+            raise RuntimeError(f"identity initialize {status} sid={sid!r}")
+        if sid in before:
+            # Record, do not retry: retrying would mask a server
+            # that re-issues an id; freshness checks assert this
+            # list stays empty.
+            self.issued_duplicates.append(sid)
         try:
             with open(self.data + ".sessions") as f:
                 recorded = f.read().splitlines()
@@ -961,7 +1002,7 @@ class Spawned:
             self._unlink()
 
     def restart(self):
-        """Same data/sessions files, new free port (persistence)."""
+        """Same data/sessions files + issued-id history, new port."""
         self._kill()
         self._start()
 
@@ -1052,29 +1093,64 @@ def identity_probe(binary):
                   f"occupier={occupier.port} own={delayed.port}")
         finally:
             delayed.stop()
+        # KeyboardInterrupt during startup: registration happens
+        # before _start and BaseException paths kill/wait, so the
+        # child must not outlive the constructor or its fixtures.
+        captured = {}
+        real_wait = Spawned._wait_identity
+
+        def interrupting_wait(self):
+            captured["proc"] = self.proc
+            captured["data"] = self.data
+            captured["registered"] = self in _LIVE_SPAWNED
+            raise KeyboardInterrupt
+
+        Spawned._wait_identity = interrupting_wait
+        try:
+            Spawned(binary, strict=False)
+            interrupted = False
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            Spawned._wait_identity = real_wait
+        check("[identity] KeyboardInterrupt at startup kills child, "
+              "removes fixtures, unregisters",
+              interrupted and captured.get("registered")
+              and captured["proc"].poll() is not None
+              and not os.path.exists(captured["data"])
+              and not os.path.exists(captured["data"] + ".sessions"))
     finally:
         occupier.stop()
 
 
 def persistence_probe(binary):
     """Session + tombstone survive restart (file-backed sessions),
-    and the terminated lifecycle holds across restarts."""
+    and the terminated lifecycle holds across restarts. Freshness
+    is judged against ONE shared issued-id history for the store:
+    startup identity ids (initial + every restart) and explicit
+    client ids all land in srv.issued_ids."""
     srv = Spawned(binary, strict=False)
     try:
-        cli = Client(srv.port, srv.token)
-        issued = set()
+        issued = srv.issued_ids
+        cli = Client(srv.port, srv.token, issued=issued)
+        before = set(issued)
         _, h, _ = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
-        issued.add(sid)
-        check("[restart] initial session id well-formed",
-              valid_sid(sid), sid)
+        check("[restart] initial session id fresh vs startup id",
+              valid_sid(sid) and sid not in before, sid)
         cli.rpc("tools/call", {
             "name": "post_message",
             "arguments": {"sender": "probe", "recipient": "bob",
                           "subject": "persist-restart", "body": "b"}},
             headers=session_headers(sid))
+        history_before = set(issued)
         srv.restart()
-        cli = Client(srv.port, srv.token)
+        cli = Client(srv.port, srv.token, issued=issued)
+        check("[restart] restart startup id tracked, no re-issue",
+              len(issued) == len(history_before) + 1
+              and not srv.issued_duplicates,
+              f"history={len(history_before)}->{len(issued)} "
+              f"dup={srv.issued_duplicates}")
         status, _, resp = cli.rpc("tools/list",
                                   headers=session_headers(sid))
         check("[restart] session survives restart",
@@ -1091,7 +1167,7 @@ def persistence_probe(binary):
             **session_headers(sid), "Accept": "application/json"})
         check("[restart] DELETE after restart 204", status == 204, str(status))
         srv.restart()
-        cli = Client(srv.port, srv.token)
+        cli = Client(srv.port, srv.token, issued=issued)
         status, _, _ = cli.rpc("tools/list",
                                headers=session_headers(sid))
         check("[restart] terminated session stays 404 after restart",
@@ -1100,22 +1176,27 @@ def persistence_probe(binary):
             "2025-06-18", headers={"Mcp-Session-Id": sid})
         check("[restart] initialize with terminated id 404 after restart",
               status == 404 and "mcp-session-id" not in h, str(status))
+        before = set(issued)
         status, h, _ = cli.initialize("2025-06-18")
         new_sid = h.get("mcp-session-id", "")
-        check("[restart] re-initialize without id fresh after restart",
+        check("[restart] re-initialize without id fresh vs ALL ids "
+              "(startup + explicit + restarts)",
               status == 200 and valid_sid(new_sid)
-              and new_sid not in issued, f"{status} {new_sid}")
+              and new_sid not in before and not srv.issued_duplicates,
+              f"{status} {new_sid} history={len(before)}")
     finally:
         srv.stop()
 
-
 def store_failure_probe(binary):
-    """Session-store I/O failure is 500/-32603, never 404: clients
-    must not discard a live session for a storage outage, and the
-    same session works again once the store is restored."""
+    """Session-store failure is 500/-32603, never 404, and the
+    JSON-RPC error preserves the request id: clients must not
+    discard a live session for a storage outage, must be able to
+    correlate the error, and the same session works again once
+    the store is restored. Corrupt/truncated persisted ids
+    (creation record or tombstone) fail closed the same way."""
     srv = Spawned(binary, strict=False)
     try:
-        cli = Client(srv.port, srv.token)
+        cli = Client(srv.port, srv.token, issued=srv.issued_ids)
         _, h, _ = cli.initialize("2025-06-18")
         sid = h.get("mcp-session-id", "")
         sessions = srv.data + ".sessions"
@@ -1125,31 +1206,35 @@ def store_failure_probe(binary):
         os.mkdir(sessions)  # read_text on a directory fails
         try:
             status, _, resp = cli.rpc(
-                "ping", headers=session_headers(sid))
-            check("[store] ping with unreadable session store "
-                  "500/-32603 (not 404)",
+                "ping", headers=session_headers(sid), rid="ping-23")
+            check("[store] ping unreadable store 500/-32603, "
+                  "id preserved (not 404/null)",
                   status == 500
-                  and resp.get("error", {}).get("code") == -32603,
+                  and resp.get("error", {}).get("code") == -32603
+                  and resp.get("id") == "ping-23",
                   f"{status} {json.dumps(resp)[:120]}")
-            status, _, _ = cli.rpc(
+            status, _, resp = cli.rpc(
                 "tools/list",
-                headers=session_headers("mb-" + "4" * 32))
-            check("[store] unknown id + broken store 500 (not 404)",
-                  status == 500, str(status))
+                headers=session_headers("mb-" + "4" * 32), rid=42)
+            check("[store] unknown id + broken store 500, id preserved",
+                  status == 500 and resp.get("id") == 42, str(status))
             status, _, _ = cli.call(
                 "DELETE", headers=session_headers(sid))
             check("[store] DELETE with broken store 500 (not 404)",
                   status == 500, str(status))
-            status, h, _ = cli.initialize(
-                "2025-06-18", headers={"Mcp-Session-Id": sid})
-            check("[store] initialize with live id + broken store 500",
-                  status == 500 and "mcp-session-id" not in h,
-                  str(status))
-            status, h, resp = cli.initialize("2025-06-18")
-            check("[store] initialize without id + broken store "
-                  "500/-32603, none issued",
+            status, h, resp = cli.initialize(
+                "2025-06-18", headers={"Mcp-Session-Id": sid},
+                rid="init-live")
+            check("[store] initialize live id + broken store 500, "
+                  "id preserved, none issued",
                   status == 500 and "mcp-session-id" not in h
-                  and resp.get("error", {}).get("code") == -32603,
+                  and resp.get("id") == "init-live", str(status))
+            status, h, resp = cli.initialize("2025-06-18", rid=42)
+            check("[store] initialize without id + broken store "
+                  "500/-32603, id preserved, none issued",
+                  status == 500 and "mcp-session-id" not in h
+                  and resp.get("error", {}).get("code") == -32603
+                  and resp.get("id") == 42,
                   f"{status} {json.dumps(resp)[:120]}")
         finally:
             os.rmdir(sessions)
@@ -1158,29 +1243,92 @@ def store_failure_probe(binary):
         status, _, resp = cli.rpc("ping", headers=session_headers(sid))
         check("[store] same session works after store recovery",
               status == 200 and "result" in resp, str(status))
+        # Truncated tombstone: terminating then shortening the
+        # tombstone id by one char must NOT resurrect the session.
+        status, _, _ = cli.call("DELETE", headers=session_headers(sid))
+        check("[store] DELETE before tombstone truncation 204",
+              status == 204, str(status))
+        with open(sessions, "rb") as f:
+            terminated = f.read()
+        assert terminated.endswith(b"\n")
+        with open(sessions, "wb") as f:
+            f.write(terminated[:-2] + b"\n")  # drop last id char
+        status, _, resp = cli.rpc(
+            "ping", headers=session_headers(sid), rid="ping-23")
+        check("[store] truncated tombstone ping 500/-32603, "
+              "id preserved (not resurrected 200)",
+              status == 500
+              and resp.get("error", {}).get("code") == -32603
+              and resp.get("id") == "ping-23",
+              f"{status} {json.dumps(resp)[:120]}")
+        status, h, resp = cli.initialize(
+            "2025-06-18", headers={"Mcp-Session-Id": sid}, rid=42)
+        check("[store] truncated tombstone initialize 500, "
+              "id preserved, none issued",
+              status == 500 and "mcp-session-id" not in h
+              and resp.get("id") == 42, str(status))
+        with open(sessions, "wb") as f:
+            f.write(terminated)
+        status, _, _ = cli.rpc("ping", headers=session_headers(sid))
+        check("[store] restored tombstone ping 404 again",
+              status == 404, str(status))
+        # Shortened creation record: unknown-looking, but corrupt.
+        before = set(srv.issued_ids)
+        _, h, _ = cli.initialize("2025-06-18")
+        sid2 = h.get("mcp-session-id", "")
+        check("[store] fresh session for creation-corruption fixture",
+              valid_sid(sid2) and sid2 not in before, sid2)
+        with open(sessions, "rb") as f:
+            created = f.read()
+        short = created.replace(
+            ("+" + sid2 + " ").encode(),
+            ("+" + sid2[:-1] + " ").encode(), 1)
+        assert short != created
+        with open(sessions, "wb") as f:
+            f.write(short)
+        status, _, resp = cli.rpc(
+            "ping", headers=session_headers(sid2), rid="ping-23")
+        check("[store] shortened creation record ping 500/-32603, "
+              "id preserved (not 404)",
+              status == 500
+              and resp.get("error", {}).get("code") == -32603
+              and resp.get("id") == "ping-23",
+              f"{status} {json.dumps(resp)[:120]}")
+        status, h, resp = cli.initialize(
+            "2025-06-18", headers={"Mcp-Session-Id": sid2}, rid=42)
+        check("[store] shortened creation initialize 500, "
+              "id preserved, none issued",
+              status == 500 and "mcp-session-id" not in h
+              and resp.get("id") == 42, str(status))
+        with open(sessions, "wb") as f:
+            f.write(created)
+        status, _, resp = cli.rpc("ping", headers=session_headers(sid2))
+        check("[store] restored creation record ping 200 again",
+              status == 200 and "result" in resp, str(status))
     finally:
         srv.stop()
+
+_URL_TARGET_RE = re.compile(r"http://127\.0\.0\.1:([0-9]+)(/mcp)?")
 
 
 def parse_url_target(target):
     """Canonical URL-mode target -> port, or None to reject.
 
-    Only http://127.0.0.1:PORT (optionally /mcp) is accepted --
-    exactly the endpoint the client will contact. Any other
-    scheme (https), host (localhost, 127.0.0.2, [::1]), path,
-    query, fragment, userinfo, or missing/invalid port is
-    rejected BEFORE a client is constructed, so URL mode can
-    never silently probe a different instance than supplied."""
-    try:
-        u = urllib.parse.urlparse(target)
-        port = u.port
-    except ValueError:
+    The ORIGINAL string must be exactly http://127.0.0.1:PORT or
+    http://127.0.0.1:PORT/mcp (decimal port, no leading zeros,
+    1..65535) -- exactly the endpoint the client will contact.
+    Comparing the whole string, not urlparse() components, is
+    the point: urlparse silently splits path parameters
+    (/mcp;tenant=staging -> path /mcp + params) and empty
+    query/fragment markers (/mcp?, /mcp#) vanish, so a component
+    check probes a DIFFERENT endpoint than supplied. Any other
+    scheme/host/path/params/query/fragment/userinfo/port form
+    is rejected BEFORE a client is constructed."""
+    match = _URL_TARGET_RE.fullmatch(target)
+    if match is None:
         return None
-    if u.scheme != "http" or port is None or not (1 <= port <= 65535):
-        return None
-    if u.netloc != f"127.0.0.1:{port}":
-        return None
-    if u.path not in ("", "/mcp") or u.query or u.fragment:
+    port = int(match.group(1))
+    if str(port) != match.group(1) or not (1 <= port <= 65535):
         return None
     return port
 
@@ -1192,67 +1340,179 @@ def parse_result_count(stdout):
     return int(match.group(1)) if match else None
 
 
+class CountingListener:
+    """Loopback listener counting every connection it receives.
+
+    Negative URL fixtures aim at this port: unchanged files only
+    prove no writes, not zero requests (a health GET leaves no
+    trace). Any connection here is proof a rejected target was
+    contacted. Replies 500 so a buggy sub-run fails fast."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.connections = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            self.connections += 1
+            try:
+                conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\n"
+                             b"Content-Type: application/json\r\n"
+                             b"Content-Length: 2\r\n"
+                             b"Connection: close\r\n\r\n{}")
+            except OSError:
+                pass
+            conn.close()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self.sock.close()
+        return self.connections
+
+
 def url_mode_probe(binary, expected_checks):
-    """Documented URL mode with a non-default CLI token: ordinary
-    AND raw fixtures must both use it (raw used to hardcode the
-    module default, so valid raw checks got 401). The parent
-    credits the sub-run only when it reports exactly the expected
-    assertion count -- a zero/shortened sub-run fails. Rejected
-    targets must exit nonzero having sent zero requests."""
-    other = "other-dummy-token"
-    srv = Spawned(binary, strict=False, token=other)
+    """Documented URL mode bound to THIS spawned instance: the
+    fixture token is the per-instance unique random token (never
+    a shared constant a replacement could also know), ordinary
+    AND raw fixtures must both use it via the CLI, and the
+    parent credits the sub-run only at the independent expected
+    assertion count. Rejected targets must exit nonzero having
+    sent zero requests (counting listener), and a replacement
+    instance on the same port must reject the original token
+    without either store changing."""
+    srv = Spawned(binary, strict=False)
+    other = srv.token
+    replacement = None
     try:
         run = subprocess.run(
             [sys.executable, os.path.abspath(__file__),
              f"http://127.0.0.1:{srv.port}", other],
             capture_output=True, text=True, timeout=180)
         count = parse_result_count(run.stdout)
-        check("[url-mode] CLI token used for ordinary + raw requests",
+        check("[url-mode] per-instance CLI token used for ordinary "
+              "+ raw requests",
               run.returncode == 0 and count == expected_checks
-              and expected_checks > 0,
+              and expected_checks == EXPECTED_PROBE_CHECKS,
               f"rc={run.returncode} sub-run checks={count} "
               f"expected={expected_checks}")
         check("[harness] zero-assertion sub-run is rejected",
               parse_result_count("RESULT ALL PASS (0 checks)") == 0
               and parse_result_count("RESULT ALL PASS") is None
               and expected_checks > 0)
-        # Negative targets aimed at this live dummy port: every
-        # one must be rejected before any request, leaving the
-        # instance's files byte-identical.
+        # Negative targets aimed at a counting listener: every
+        # one must be rejected before any connection, and the
+        # live dummy instance's files stay byte-identical too.
         with open(srv.data + ".sessions", "rb") as f:
             sessions_before = f.read()
         with open(srv.data, "rb") as f:
             data_before = f.read()
-        rejected = (
-            f"https://127.0.0.1:{srv.port}",
-            f"http://127.0.0.2:{srv.port}",
-            f"http://localhost:{srv.port}",
-            f"http://127.0.0.1:{srv.port}/staging",
-            f"http://127.0.0.1:{srv.port}/mcp?x=1",
-            f"http://127.0.0.1:{srv.port}#frag",
-            f"http://user@127.0.0.1:{srv.port}",
-            "http://127.0.0.1",
-            f"http://127.0.0.1:{srv.port}/",
-        )
-        for target in rejected:
-            run = subprocess.run(
-                [sys.executable, os.path.abspath(__file__), target, other],
-                capture_output=True, text=True, timeout=60)
-            check(f"[url-mode] rejected target {target}",
-                  run.returncode != 0
-                  and "rejected" in (run.stdout + run.stderr),
-                  f"rc={run.returncode}")
+        listener = CountingListener()
+        try:
+            cport = listener.port
+            rejected = (
+                f"https://127.0.0.1:{cport}",
+                f"http://127.0.0.2:{cport}",
+                f"http://localhost:{cport}",
+                f"http://127.0.0.1:{cport}/staging",
+                f"http://127.0.0.1:{cport}/mcp?x=1",
+                f"http://127.0.0.1:{cport}#frag",
+                f"http://user@127.0.0.1:{cport}",
+                "http://127.0.0.1",
+                f"http://127.0.0.1:{cport}/",
+                f"http://127.0.0.1:{cport}/mcp;tenant=staging",
+                f"http://127.0.0.1:{cport}/mcp;v=1",
+                f"http://127.0.0.1:{cport}/mcp?",
+                f"http://127.0.0.1:{cport}/mcp#",
+                f"http://127.0.0.1:{cport}?",
+                f"http://127.0.0.1:{cport}#",
+                f"http://127.0.0.1:{cport}/mcp/",
+                f"HTTP://127.0.0.1:{cport}/mcp",
+                f"http://127.0.0.1:0{cport}/mcp",
+            )
+            for target in rejected:
+                run = subprocess.run(
+                    [sys.executable, os.path.abspath(__file__),
+                     target, other],
+                    capture_output=True, text=True, timeout=60)
+                check(f"[url-mode] rejected target {target}",
+                      run.returncode != 0
+                      and "rejected" in (run.stdout + run.stderr),
+                      f"rc={run.returncode}")
+        finally:
+            connections = listener.close()
         with open(srv.data + ".sessions", "rb") as f:
             sessions_after = f.read()
         with open(srv.data, "rb") as f:
             data_after = f.read()
         check("[url-mode] rejected targets sent zero requests "
-              "(files byte-identical)",
-              sessions_after == sessions_before
-              and data_after == data_before)
+              "(counting listener + files byte-identical)",
+              connections == 0
+              and sessions_after == sessions_before
+              and data_after == data_before,
+              f"connections={connections}")
+        # Replacement handoff: original dies, a different instance
+        # (own store, own unique token) takes the same port, and
+        # the URL-mode CLI still presenting the ORIGINAL token
+        # must fail without writing to either store.
+        orig_port, orig_data = srv.port, srv.data
+        with open(orig_data + ".sessions", "rb") as f:
+            orig_sessions = f.read()
+        with open(orig_data, "rb") as f:
+            orig_messages = f.read()
+        srv.stop(cleanup=False)
+        srv = None
+        replacement = Spawned(binary, strict=False, port=orig_port)
+        check("[url-mode] fixture token unique per instance "
+              "(replacement token differs)",
+              replacement.token != other and other != TOKEN)
+        with open(replacement.data + ".sessions", "rb") as f:
+            repl_sessions = f.read()
+        with open(replacement.data, "rb") as f:
+            repl_messages = f.read()
+        run = subprocess.run(
+            [sys.executable, os.path.abspath(__file__),
+             f"http://127.0.0.1:{orig_port}", other],
+            capture_output=True, text=True, timeout=180)
+        with open(replacement.data + ".sessions", "rb") as f:
+            repl_sessions_after = f.read()
+        with open(replacement.data, "rb") as f:
+            repl_messages_after = f.read()
+        with open(orig_data + ".sessions", "rb") as f:
+            orig_sessions_after = f.read()
+        with open(orig_data, "rb") as f:
+            orig_messages_after = f.read()
+        check("[url-mode] replacement on same port rejects original "
+              "token, neither store changes",
+              run.returncode != 0
+              and repl_sessions_after == repl_sessions
+              and repl_messages_after == repl_messages
+              and orig_sessions_after == orig_sessions
+              and orig_messages_after == orig_messages,
+              f"rc={run.returncode}")
+        for path in (orig_data, orig_data + ".sessions"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
     finally:
-        srv.stop()
-
+        if replacement is not None:
+            replacement.stop()
+        if srv is not None:
+            srv.stop()
 
 def harness_probe():
     """Assertion-harness self-tests: repeated response fields and
@@ -1291,6 +1551,10 @@ def main():
         print(f"probing already-running DUMMY instance at {target} "
               "(strict-mode + restart sections skipped)")
         probe(Client(port, token), strict=False)
+        if CHECKS[0] != EXPECTED_PROBE_CHECKS:
+            FAILURES.append(
+                f"assertion floor: {CHECKS[0]} != "
+                f"{EXPECTED_PROBE_CHECKS} probe checks")
     else:
         if len(sys.argv) > 2:
             print(f"rejected extra arguments {sys.argv[2:]!r}: binary "
@@ -1299,20 +1563,25 @@ def main():
         harness_probe()
         srv = Spawned(target, strict=False)
         try:
-            before = CHECKS[0]
-            probe(Client(srv.port, srv.token), strict=False)
-            default_checks = CHECKS[0] - before
+            probe(Client(srv.port, srv.token, issued=srv.issued_ids),
+                  strict=False)
         finally:
             srv.stop()
         srv = Spawned(target, strict=True)
         try:
-            probe(Client(srv.port, srv.token), strict=True)
+            probe(Client(srv.port, srv.token, issued=srv.issued_ids),
+                  strict=True)
         finally:
             srv.stop()
         identity_probe(target)
         persistence_probe(target)
         store_failure_probe(target)
-        url_mode_probe(target, default_checks)
+        # Independent floor, not the count this run happened to
+        # produce: a removed shared assertion fails here.
+        url_mode_probe(target, EXPECTED_PROBE_CHECKS)
+        check("[harness] assertion floor (independent total)",
+              CHECKS[0] + 1 == EXPECTED_TOTAL_CHECKS,
+              f"{CHECKS[0] + 1} vs {EXPECTED_TOTAL_CHECKS}")
     print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
           else f"ALL PASS ({CHECKS[0]} checks)")
     sys.exit(1 if FAILURES else 0)

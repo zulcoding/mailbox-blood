@@ -591,6 +591,41 @@ fn body_is_initialize(body: [u8]) -> bool {
     method == "initialize"
 }
 
+// Raw JSON-RPC id of a single-object POST body, for correlating a
+// session-store 500/-32603 raised before process_body runs (gate
+// lookup, session issuance). String/number/null ids are echoed
+// exactly as process_one would; anything else -- batch, notification
+// (no id), unparseable/trailing data, id of another type -- has no
+// single identifiable id and yields "null".
+fn request_id_raw(body: [u8]) -> str {
+    let start: u64 = 0
+    let end: u64 = body.len
+    while start < end && (body[start] == 32 || body[start] == 9 || body[start] == 10 || body[start] == 13) {
+        start += 1
+    }
+    while end > start && (body[end - 1] == 32 || body[end - 1] == 9 || body[end - 1] == 10 || body[end - 1] == 13) {
+        end -= 1
+    }
+    if start >= end {
+        return "null"
+    }
+    let cur = std.json.Cursor.new(body[start..end])
+    let raw = try { cur.raw()? } catch { _ => return "null" }
+    if raw.len != end - start {
+        return "null"
+    }
+    let k = try { cur.kind()? } catch { _ => return "null" }
+    if !(k is .Object) {
+        return "null"
+    }
+    let idc = field_cursor(cur, "id") ?? return "null"
+    let ik = try { idc.kind()? } catch { _ => return "null" }
+    if ik is .Bool || ik is .Array || ik is .Object {
+        return "null"
+    }
+    try { std.text.from_utf8_slice(idc.raw()?)? } catch { _ => "null" }
+}
+
 // ---------- sessions (file-backed, like storage) ----------
 // Append-only records next to the data file: "+<id> <version>" on
 // initialize, "-<id>" on DELETE termination; last record wins. The
@@ -604,10 +639,32 @@ fn sessions_path() -> str needs { std.sys.Env } {
     p
 }
 
+// Persisted ids must match the generated format exactly
+// ("mb-" + 32 lowercase hex, see new_session_id). A shortened /
+// truncated / otherwise malformed id in a creation record or
+// tombstone is corruption (500/-32603), never a different session:
+// without this, truncating a tombstone resurrects the terminated
+// session and truncating a creation record fakes an unknown id.
+fn valid_session_id(id: str) -> bool {
+    if id.len() != 35 || !id.starts_with("mb-") {
+        return false
+    }
+    let i: u64 = 3
+    while i < 35 {
+        let b = id.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 // Tri-state lookup: (0, "") = unknown or terminated (no matching
 // live record in a readable store), (1, version) = live session,
 // (2, "") = the store itself is unavailable/corrupt (exists/read
-// failure, or a record line that is not "+<id> <version>"/"-<id>").
+// failure, or a record line that is not "+<id> <version>"/"-<id>"
+// with <id> in the exact generated format).
 // Callers must not collapse (2) into (0): reporting a storage
 // failure as 404 tells the client to discard a possibly-live
 // session and re-initialize futilely; it is a 500/-32603 instead.
@@ -626,7 +683,7 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
         }
         if line.starts_with("+") {
             let parts = line[1..line.len()].clone().split(" ")
-            if parts.len() != 2 || parts[0].len() == 0
+            if parts.len() != 2 || !valid_session_id(parts[0].clone())
                 || !supported_version(parts[1].clone())
             {
                 return (2, "")
@@ -637,7 +694,7 @@ fn session_lookup(id: str) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
             }
         } else if line.starts_with("-") {
             let dead = line[1..line.len()].clone()
-            if dead.len() == 0 || dead.contains(" ") {
+            if !valid_session_id(dead.clone()) {
                 return (2, "")
             }
             if dead == id {
@@ -1241,8 +1298,12 @@ fn require_session() -> bool needs { std.sys.Env } {
 // (unknown/terminated 404 -- including an initialize carrying such
 // an id, per the MCP lifecycle: the client must re-initialize
 // without it; a live id on initialize re-issues fresh and leaves
-// the old session alone; session-store I/O failure or corruption
-// is 500/-32603, never 404; missing 400 only in strict mode -- the
+// the old session alone, unless its MCP-Protocol-Version header
+// mismatches that session's negotiated version (400, no issuance,
+// initialize included); session-store I/O failure or corruption
+// is 500/-32603 preserving the POST request id (id_raw; "null"
+// for GET/DELETE, which carry no JSON-RPC id), never 404; missing
+// 400 only in strict mode -- the
 // default keeps legacy stateless CLI/daemon clients working, see
 // COMPAT.md), negotiated-version mismatch 400, Accept 406 (POST
 // JSON / GET SSE), Content-Type 415 (POST only). Singleton headers
@@ -1250,7 +1311,7 @@ fn require_session() -> bool needs { std.sys.Env } {
 // Content-Type) duplicated or non-UTF-8 fail closed; repeated
 // Accept fields combine. An absent MCP-Protocol-Version header is
 // assumed 2025-03-26 per spec and allowed.
-fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64)
+fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64, id_raw: str)
     -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Env }
 {
@@ -1289,7 +1350,7 @@ fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64)
     if session is .Some(sid) {
         let (state, negotiated) = session_lookup(sid)
         if state == 2 {
-            return .Some(json_response_h(500, rpc_error("null", -32603, "session store unavailable"), cors))
+            return .Some(json_response_h(500, rpc_error(id_raw, -32603, "session store unavailable"), cors))
         }
         if state == 0 {
             // Unknown/terminated id: 404 for every method,
@@ -1298,11 +1359,13 @@ fn mcp_gate(req: http.Request, is_initialize: bool, kind: u64)
             // new initialize WITHOUT a session id attached.
             return .Some(json_response_h(404, "{\"error\":\"unknown or terminated session; re-initialize without Mcp-Session-Id\"}", cors))
         }
-        if !is_initialize {
-            if proto is .Some(v) {
-                if v != negotiated {
-                    return .Some(json_response_h(400, "{\"error\":\"MCP-Protocol-Version does not match negotiated session version\"}", cors))
-                }
+        // Negotiated-version mismatch is 400 for every method
+        // carrying the live id, initialize included: re-issuing
+        // under a header that contradicts the attached session
+        // would silently bypass the documented check.
+        if proto is .Some(v) {
+            if v != negotiated {
+                return .Some(json_response_h(400, "{\"error\":\"MCP-Protocol-Version does not match negotiated session version\"}", cors))
             }
         }
     } else if !is_initialize && require_session() {
@@ -1448,7 +1511,8 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
             0 => http.Outcome.Reply(json_response(200, "{\"status\":\"ok\",\"service\":\"mailbox-blood\"}"))
             1 => {
                 let is_init = body_is_initialize(req.body_bytes())
-                if mcp_gate(req, is_init, 0) is .Some(refusal) {
+                let id_raw = request_id_raw(req.body_bytes())
+                if mcp_gate(req, is_init, 0, id_raw.clone()) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let cors = cors_headers(single_header(header_values(req, "Origin")))
@@ -1459,7 +1523,7 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
                         // response. If it cannot be recorded, fail
                         // closed with 500 instead of a session the
                         // next request would 404 on.
-                        let sid = session_create(version.clone()) ?? return http.Outcome.Reply(json_response_h(500, rpc_error("null", -32603, "session store unavailable"), cors))
+                        let sid = session_create(version.clone()) ?? return http.Outcome.Reply(json_response_h(500, rpc_error(id_raw, -32603, "session store unavailable"), cors))
                         let h = cors.clone()
                         h.push("Mcp-Session-Id: ")
                         h.push(sid)
@@ -1504,7 +1568,7 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
                 // GET /mcp: no server-initiated MCP SSE stream here
                 // (live mailbox events are on the non-MCP /events);
                 // 405 is the spec-sanctioned answer.
-                if mcp_gate(req, false, 1) is .Some(refusal) {
+                if mcp_gate(req, false, 1, "null") is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let h = cors_headers(single_header(header_values(req, "Origin")))
@@ -1513,7 +1577,7 @@ layer Exchange.Mb: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random
             }
             4 => {
                 // DELETE /mcp: explicit session termination.
-                if mcp_gate(req, false, 2) is .Some(refusal) {
+                if mcp_gate(req, false, 2, "null") is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let cors = cors_headers(single_header(header_values(req, "Origin")))

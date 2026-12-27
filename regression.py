@@ -48,6 +48,12 @@ Spawns disposable instances on loopback ports with crafted data files
      empty-token startup sends nothing to an occupier; spawned
      servers are killed on exception paths (registry + context
      manager), never orphaned.
+ 15. Astra/Sol PR#2 R4: corrupt/truncated persisted session ids
+     (tombstone + creation, uppercase/non-hex/overlong) are
+     500/-32603 preserving the request id, never resurrection or
+     false 404; live-id initialize with protocol mismatch is 400;
+     KeyboardInterrupt during startup kills the child and removes
+     fixtures; independent assertion floor.
 """
 import atexit
 import http.client
@@ -65,6 +71,11 @@ import time
 BIN = sys.argv[1]
 FAILURES = []
 CHECKS = [0]
+
+# Independent assertion floor: literal expected total, not derived
+# from this run. Removing a check fails the run (CI also greps the
+# exact RESULT line). Update deliberately when adding checks.
+EXPECTED_CHECKS = 99
 
 
 def free_port():
@@ -230,9 +241,10 @@ def _child_socket_inodes(pid):
 class Server:
     """Disposable instance; use as a context manager where possible.
 
-    Every live Server is registered in _LIVE_SERVERS and killed by
-    the atexit cleanup before temp files are removed, so an
-    exception mid-section cannot orphan the child. Each instance
+    Every live Server is registered in _LIVE_SERVERS BEFORE it
+    starts and killed by the atexit cleanup before temp files are
+    removed, so an exception -- KeyboardInterrupt included --
+    mid-startup or mid-section cannot orphan the child. Each instance
     gets a unique random token only its child knows: if the
     verified child dies and a replacement acquires the port, our
     authenticated writes get 401 there instead of landing."""
@@ -243,8 +255,13 @@ class Server:
         self.token = self.extra_env.get(
             "MAILBOX_BLOOD_TOKEN", "dummy-" + secrets.token_hex(16))
         self.proc = None
-        self._start()
+        self.port = None
         _LIVE_SERVERS.add(self)
+        try:
+            self._start()
+        except BaseException:
+            self.stop()
+            raise
 
     def __enter__(self):
         return self
@@ -280,11 +297,13 @@ class Server:
             try:
                 self._wait_owned()
                 return
-            except Exception as err:
-                last_err = err
+            except BaseException as err:
                 if self.proc.poll() is None:
                     self.proc.kill()
                 self.proc.wait()
+                if not isinstance(err, Exception):
+                    raise  # KeyboardInterrupt/SystemExit: no retry
+                last_err = err
         raise RuntimeError(f"could not spawn own instance: {last_err}")
 
     def _wait_owned(self):
@@ -837,23 +856,30 @@ with Server(path) as srv:
     os.unlink(sessions)
     os.mkdir(sessions)
     try:
-        status, data = srv.call("POST", "/mcp", ping, headers=sh)
-        check("pr2-r3 ping broken session store 500/-32603 (not 404)",
+        status, data = srv.call(
+            "POST", "/mcp",
+            {"jsonrpc": "2.0", "id": "ping-23", "method": "ping"},
+            headers=sh)
+        check("pr2-r3 ping broken session store 500/-32603, "
+              "id preserved (not 404/null)",
               status == 500
-              and json.loads(data).get("error", {}).get("code") == -32603,
+              and json.loads(data).get("error", {}).get("code") == -32603
+              and json.loads(data).get("id") == "ping-23",
               f"{status} {data[:120]}")
         status, _ = srv.call("DELETE", "/mcp", headers=sh)
         check("pr2-r3 DELETE broken session store 500 (not 404)",
               status == 500, str(status))
         status, h, data = srv.call_h("POST", "/mcp", {
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "jsonrpc": "2.0", "id": 42, "method": "initialize",
             "params": {"protocolVersion": "2025-06-18",
                        "capabilities": {},
                        "clientInfo": {"name": "regression",
                                       "version": "0"}}})
-        check("pr2-r3 initialize broken store 500/-32603, none issued",
+        check("pr2-r3 initialize broken store 500/-32603, "
+              "id preserved, none issued",
               status == 500 and "mcp-session-id" not in h
-              and json.loads(data).get("error", {}).get("code") == -32603,
+              and json.loads(data).get("error", {}).get("code") == -32603
+              and json.loads(data).get("id") == 42,
               f"{status} {data[:120]}")
     finally:
         os.rmdir(sessions)
@@ -911,6 +937,137 @@ check("atexit registry kills unstopped server",
 registry_srv.stop()  # idempotent second stop must not raise
 check("server stop is idempotent", True)
 
+# 14. R4: corrupt/truncated persisted ids fail closed 500/-32603
+# preserving the request id; live-id initialize mismatch 400.
+path = with_data("")
+with Server(path) as srv:
+    sessions = path + ".sessions"
+
+    def init14(rid=1, headers=None):
+        return srv.call_h("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": rid, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18",
+                       "capabilities": {},
+                       "clientInfo": {"name": "regression",
+                                      "version": "0"}}},
+            headers=headers)
+
+    def ping14(sid, rid="ping-23"):
+        return srv.call("POST", "/mcp",
+                        {"jsonrpc": "2.0", "id": rid, "method": "ping"},
+                        headers={"Mcp-Session-Id": sid,
+                                 "MCP-Protocol-Version": "2025-06-18"})
+
+    _, h, _ = init14()
+    tsid = h.get("mcp-session-id", "")
+    srv.call("DELETE", "/mcp", headers={
+        "Mcp-Session-Id": tsid, "MCP-Protocol-Version": "2025-06-18"})
+    with open(sessions, "rb") as f:
+        terminated = f.read()
+    with open(sessions, "wb") as f:
+        f.write(terminated[:-6] + b"\n")  # truncate tombstone 5 chars
+    status, data = ping14(tsid)
+    check("pr2-r4 truncated tombstone ping 500/-32603, id preserved "
+          "(not resurrected)",
+          status == 500
+          and json.loads(data).get("error", {}).get("code") == -32603
+          and json.loads(data).get("id") == "ping-23",
+          f"{status} {data[:120]}")
+    status, h, data = init14(rid=42, headers={"Mcp-Session-Id": tsid})
+    check("pr2-r4 truncated tombstone initialize 500, id preserved, "
+          "none issued",
+          status == 500 and "mcp-session-id" not in h
+          and json.loads(data).get("id") == 42, f"{status} {data[:120]}")
+    with open(sessions, "wb") as f:
+        f.write(terminated)
+    status, _ = ping14(tsid)
+    check("pr2-r4 restored tombstone ping 404", status == 404, str(status))
+
+    _, h, _ = init14()
+    csid = h.get("mcp-session-id", "")
+    with open(sessions, "rb") as f:
+        created = f.read()
+    short = created.replace(("+" + csid + " ").encode(),
+                            ("+" + csid[:-1] + " ").encode(), 1)
+    assert short != created
+    with open(sessions, "wb") as f:
+        f.write(short)
+    status, data = ping14(csid)
+    check("pr2-r4 shortened creation ping 500/-32603, id preserved "
+          "(not false 404)",
+          status == 500
+          and json.loads(data).get("error", {}).get("code") == -32603
+          and json.loads(data).get("id") == "ping-23",
+          f"{status} {data[:120]}")
+    status, h, data = init14(rid=42, headers={"Mcp-Session-Id": csid})
+    check("pr2-r4 shortened creation initialize 500, id preserved, "
+          "none issued",
+          status == 500 and "mcp-session-id" not in h
+          and json.loads(data).get("id") == 42, f"{status} {data[:120]}")
+    with open(sessions, "wb") as f:
+        f.write(created)
+    status, _ = ping14(csid)
+    check("pr2-r4 restored creation ping 200", status == 200, str(status))
+
+    # Other malformed persisted-id shapes are corruption too.
+    for label, variant in (
+            ("uppercase hex", "mb-" + "A" * 32),
+            ("non-hex", "mb-" + "g" * 32),
+            ("overlong", "mb-" + "a" * 33)):
+        corrupt = created.replace(("+" + csid + " ").encode(),
+                                  ("+" + variant + " ").encode(), 1)
+        assert corrupt != created
+        with open(sessions, "wb") as f:
+            f.write(corrupt)
+        status, data = ping14(csid)
+        check(f"pr2-r4 corrupt creation id ({label}) ping 500, "
+              "id preserved",
+              status == 500 and json.loads(data).get("id") == "ping-23",
+              f"{status} {data[:120]}")
+        with open(sessions, "wb") as f:
+            f.write(created)
+
+    # Live-id initialize: protocol mismatch 400/no issuance (same
+    # as ordinary requests); matching header re-issues fresh.
+    status, h, _ = init14(headers={
+        "Mcp-Session-Id": csid, "MCP-Protocol-Version": "2025-03-26"})
+    check("pr2-r4 initialize live id + protocol mismatch 400, "
+          "none issued",
+          status == 400 and "mcp-session-id" not in h, str(status))
+    status, h, _ = init14(headers={
+        "Mcp-Session-Id": csid, "MCP-Protocol-Version": "2025-06-18"})
+    check("pr2-r4 initialize live id + matching protocol 200 fresh",
+          status == 200 and valid_sid(h.get("mcp-session-id", ""))
+          and h.get("mcp-session-id") != csid, str(status))
+
+# KeyboardInterrupt during startup: registered before _start,
+# BaseException path kills/waits and removes fixtures.
+ki_path = with_data("")
+ki_captured = {}
+_real_wait_owned = Server._wait_owned
+
+def _interrupting_wait_owned(self):
+    ki_captured["proc"] = self.proc
+    ki_captured["registered"] = self in _LIVE_SERVERS
+    raise KeyboardInterrupt
+
+Server._wait_owned = _interrupting_wait_owned
+try:
+    Server(ki_path)
+    ki_interrupted = False
+except KeyboardInterrupt:
+    ki_interrupted = True
+finally:
+    Server._wait_owned = _real_wait_owned
+check("pr2-r4 KeyboardInterrupt at startup kills child, unregisters",
+      ki_interrupted and ki_captured.get("registered")
+      and ki_captured["proc"].poll() is not None
+      and all(srv.proc is not ki_captured["proc"]
+              for srv in _LIVE_SERVERS))
+check("pr2-r4 KeyboardInterrupt at startup removes fixture files",
+      not os.path.exists(ki_path)
+      and not os.path.exists(ki_path + ".sessions"))
+
 _temp_snapshot = list(_TEMP_FILES) + [p + ".sessions"
                                       for p in _TEMP_FILES] \
     + list(_TEMP_DIRS)
@@ -919,6 +1076,9 @@ check("temp fixtures cleaned up (data, .sessions, dirs)",
       not any(os.path.exists(p) for p in _temp_snapshot),
       str([p for p in _temp_snapshot if os.path.exists(p)]))
 
+if CHECKS[0] != EXPECTED_CHECKS:
+    FAILURES.append(
+        f"assertion floor: {CHECKS[0]} != {EXPECTED_CHECKS} checks")
 print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
       else f"ALL PASS ({CHECKS[0]} checks)")
 sys.exit(1 if FAILURES else 0)

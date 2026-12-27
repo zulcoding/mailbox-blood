@@ -8,7 +8,7 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (86 checks) and `compat_probe.py` (269 checks). Performance numbers below are Oracle arm64.
+`regression.py` (99 checks) and `compat_probe.py` (295 checks). Performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -71,9 +71,13 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   + `MCP-Protocol-Version`; unknown/terminated session → `404`,
   including an `initialize` carrying such an id (re-initialize
   without it; a live id re-issues fresh); session-store I/O
-  failure/corruption → `500`/`-32603`, never `404`, and the id
-  recovers with the store; protocol header unsupported or mismatching
-  the negotiated session version → `400`, absent header assumed
+  failure/corruption (including truncated/malformed persisted
+  session ids in creation records or tombstones) → `500`/`-32603`
+  preserving the JSON-RPC request id, never `404`/resurrection,
+  and the id recovers with the store; protocol header unsupported
+  or mismatching the negotiated session version → `400`
+  (live-id `initialize` included, no session issued), absent
+  header assumed
   2025-03-26. Missing session id is served by default (legacy
   stateless CLI/daemon); `MAILBOX_BLOOD_REQUIRE_SESSION=1` → `400`
 - `notifications/initialized` → `202` (session validated first)
@@ -152,7 +156,7 @@ after kill+restart the smoke message is still readable with `acked:true`
 SSE post→event latency (10 posts, same container): median 0.54 ms,
 max 1.10 ms. The timer starts before the synchronous post call, so
 this includes the post round-trip, not just event delivery.
-`regression.py` (86 checks) covers torn-tail rejection (ASCII and
+`regression.py` (99 checks) covers torn-tail rejection (ASCII and
 mid-UTF-8), missing-newline repair, ack-spacing id allocation,
 outer-whitespace records, SSE recipient decoding (value and
 key)/absent-vs-empty/bare/duplicate, storage read failure plus write
@@ -162,12 +166,17 @@ Origin + protocol, blank allowlist, session/tombstone restart
 persistence, RFC 9110 Accept structure, exact `Allow` tokens,
 listener-ownership-before-write, temp-fixture cleanup, terminated-
 on-initialize 404, session-store failure 500/-32603 + recovery,
-repeated-field header assertions, exception-path server cleanup).
-`compat_probe.py` binary mode is 269 checks (118 default + 118
-strict + 4 harness + 4 occupied-port identity incl. delayed child
-and token-bound replacement + 7 restart + 6 session-store failure
-+ 12 URL-mode validation/token); both scripts print their exact
-count.
+repeated-field header assertions, exception-path server cleanup,
+corrupt/truncated persisted session ids, live-id initialize
+protocol mismatch, KeyboardInterrupt startup cleanup, independent
+assertion floor).
+`compat_probe.py` binary mode is 295 checks (120 default + 120
+strict + 4 harness + 5 occupied-port identity incl. delayed child,
+token-bound replacement and KeyboardInterrupt startup + 8 restart
+(shared issued-id history incl. startup ids) + 14 session-store
+failure/corruption + 23 URL-mode validation/token/replacement
++ 1 independent assertion floor); both scripts print their exact
+count and fail below their literal floor constants.
 
 ## Bench 2026-12-27, measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
 read/list limit=5 run before post bench; Python loadgen same container)

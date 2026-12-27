@@ -32,12 +32,17 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   an unknown or terminated session id get **404**; so does an
   `initialize` carrying such an id (2025-06-18 session lifecycle:
   the client re-initializes **without** the id attached, and the
-  fresh id differs from every previously issued one). An
+  fresh id differs from every previously issued one, startup
+  identity ids included). An
   `initialize` carrying a *live* id re-issues fresh and leaves the
   old session alone. A known session whose
   `MCP-Protocol-Version` header differs from the negotiated
-  version gets **400**. A session-store I/O failure or corrupt
-  record is **500** with JSON-RPC `-32603`, never 404 — the client
+  version gets **400** — live-id `initialize` included, with no
+  session issued. A session-store I/O failure or corrupt
+  record (including a truncated/malformed persisted id in a
+  creation record or tombstone, which must never resurrect a
+  terminated session or fake an unknown one) is **500** with
+  JSON-RPC `-32603` preserving the request id, never 404 — the client
   must not discard a possibly-live session for a storage outage,
   and the same id works again once the store is restored
   (probe `[store]` + regression section 13).
@@ -177,11 +182,14 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **269 checks** at this head (118 default + 118
-strict + 4 harness self-tests + 4 occupied-port identity + 7
-restart persistence + 6 session-store failure + 12 URL-mode
-validation/token; the probe prints its own exact count,
-`RESULT ALL PASS (269 checks)`). Spawned instances use free
+Binary mode is **295 checks** at this head (120 default + 120
+strict + 4 harness self-tests + 5 occupied-port identity + 8
+restart persistence + 14 session-store failure/corruption + 23
+URL-mode validation/token/replacement + 1 assertion floor; the
+probe prints its own exact count,
+`RESULT ALL PASS (295 checks)`, and literal floor constants
+(`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
+the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any
 request: the sole LISTEN socket on the port (`/proc/net/tcp`) must
 belong to the spawned child (`/proc/<pid>/fd`); while it is absent
@@ -192,18 +200,26 @@ occupier's data/session files byte-identical. Only then does
 initialize run, and it must record in the instance's own
 `.sessions` file. Writes are additionally bound to the verified
 instance by a unique random token per spawned instance (only that
-child knows it): a replacement that acquires the port after the
-ownership proof answers 401 and records nothing. Inherited
+child knows it — the URL-mode fixture included, no shared
+constant): a replacement that acquires the port after the
+ownership proof answers 401 and records nothing, exercised
+end-to-end in URL mode against a replacement on the same port
+with neither store changing. Spawned instances register for
+cleanup before starting, so KeyboardInterrupt during startup
+kills the child and removes its fixtures. Inherited
 `MAILBOX_BLOOD_REQUIRE_SESSION` / `MAILBOX_BLOOD_ALLOWED_ORIGINS`
 are cleared with the mode set explicitly per child. URL mode
-accepts only the canonical `http://127.0.0.1:PORT[/mcp]` form —
-any other scheme/host/path/query/fragment/userinfo/missing port
-is rejected before any request is sent (negative fixtures prove
-zero requests via byte-identical files) — runs the 118
+accepts only the canonical `http://127.0.0.1:PORT[/mcp]` form,
+matched against the whole original string — any other
+scheme/host/path, path parameters (`/mcp;tenant=staging`), empty
+or non-empty query/fragment, userinfo, or missing/non-canonical
+port is rejected before any request is sent (negative fixtures
+aim at a counting listener proving zero connections, plus
+byte-identical files) — runs the 120
 default-mode checks only, uses its CLI token for raw fixtures
 too, and the parent credits the sub-run only when it reports
-exactly the expected assertion count (a zero/shortened sub-run
-fails).
+exactly the independent expected assertion count (a
+zero/shortened sub-run fails).
 
 ## What a real-client proof would take (Rizky gate)
 
