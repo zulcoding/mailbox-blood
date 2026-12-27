@@ -1461,7 +1461,8 @@ with Server(path) as srv:
           and isinstance(batch, list) and len(batch) == 2
           and jsonrpc_result_ok(batch[0], "req-a")
           and jsonrpc_result_ok(batch[1], 27)
-          and ghost == {"messages": []}
+          and ghost == {"messages": [], "count": 0}
+          and type(ghost.get("count")) is int
           and messages_after15 == messages_before15,
           f"{status} {data[:120]} ghost={ghost}")
     unknown15 = "mb-" + "0" * 32

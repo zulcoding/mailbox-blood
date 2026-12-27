@@ -1774,7 +1774,8 @@ def store_failure_probe(binary):
               and isinstance(batch, list) and len(batch) == 2
               and jsonrpc_result_ok(batch[0], "r5-1")
               and jsonrpc_result_ok(batch[1], 42)
-              and ghost == {"messages": []}
+              and ghost == {"messages": [], "count": 0}
+              and type(ghost.get("count")) is int
               and messages_after == messages_before,
               f"batch={status} read={read_status} {data[:120]} "
               f"ghost={ghost}")
