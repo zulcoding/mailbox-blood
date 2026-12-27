@@ -2,3 +2,4 @@ mailbox.jsonl
 mailbox-blood
 *.log
 package.lock
+*.jsonl.sessions

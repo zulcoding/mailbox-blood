@@ -33,7 +33,7 @@ jobs:
           /tmp/blood/blood build --release --opt 3 -o mailbox-blood
       - name: Smoke + bench (seeded fixture, 1s heartbeat)
         run: |
-          python3 -m py_compile smoke_bench.py regression.py
+          python3 -m py_compile smoke_bench.py regression.py compat_probe.py
           python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl
           MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.jsonl \
             MAILBOX_BLOOD_PORT=18110 MAILBOX_BLOOD_HEARTBEAT_MS=1000 \
@@ -50,16 +50,26 @@ jobs:
           sleep 1
           python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
           kill "$(cat /tmp/mb.pid)"
-      - name: Regression (torn tail, ack spacing, SSE decode, -32603)
-        run: python3 regression.py ./mailbox-blood
+      - name: Regression 132 checks (torn tail, ack spacing, SSE decode, -32603, compat, PR2 headers)
+        run: |
+          set -o pipefail
+          python3 regression.py ./mailbox-blood | tee /tmp/regression.out
+          grep -q "^RESULT ALL PASS (132 checks)$" /tmp/regression.out
+      - name: MCP compat probe 352 checks (simulator, dummy loopback; not a real client)
+        run: |
+          set -o pipefail
+          python3 compat_probe.py ./mailbox-blood | tee /tmp/compat.out
+          grep -q "^RESULT ALL PASS (352 checks)$" /tmp/compat.out
       - name: Required files + pins
         run: |
-          for f in main.blood package.blood README.md COMPARE.md AGENTS.md LICENSE smoke_bench.py regression.py; do
+          for f in main.blood package.blood README.md COMPARE.md COMPAT.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py; do
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
           grep -q "0.0.24" README.md
           grep -q "65b46083" README.md
           grep -qi "spike" AGENTS.md
+          grep -qi "simulator" COMPAT.md
+          grep -qi "not Dot" compat_probe.py
           for code in 32700 32600 32601 32602 32603; do
             grep -q "$code" README.md || { echo "error code $code undocumented"; exit 1; }
             grep -q "$code" main.blood || { echo "error code $code not in main.blood"; exit 1; }
