@@ -22,13 +22,18 @@ This scanner is structural instead:
     that matches a pattern. `--self-test` proves that by scanning
     this very file and requiring a clean result.
   * `--check-workflow` parses the workflow (a different file, so no
-    self-match) and rejects: any `uses:` not pinned to a full 40-hex
-    commit SHA, a missing scanner/self-test invocation, and any
-    grep-family invocation that is recursive (any flag spelling:
-    combined, separate, or long form) or not quiet. Recursive search
-    belongs here, not in shell, so no flag spelling can reintroduce
-    match printing. Checker messages carry rule + line number only,
-    never the offending line's content.
+    self-match) as steps with run scripts and shell command
+    boundaries, and rejects: any `uses:` not pinned to a full 40-hex
+    commit SHA; a scanner/self-test/checker invocation that is not
+    an actual unconditional shell command (echoed, quoted, joined
+    with `|| true`, behind `false &&`, in a conditional step or
+    shell body, after `exit`, or after `set +e` does not count);
+    and any grep-family command that is recursive (any flag
+    spelling: combined, separate, or long form) or not quiet by
+    its own tokens (a neighbour command's flags do not count).
+    Recursive search belongs here, not in shell, so no flag
+    spelling can reintroduce match printing. Checker messages
+    carry rule + line number only, never the offending content.
 
 Scope matches the previous grep scan: `.git` is skipped, and the two
 build artifacts `blood.tar.gz` (checksummed download) and
@@ -156,21 +161,124 @@ def run_scan(root):
 
 
 # --- workflow checker -------------------------------------------------------
+#
+# The checker is deliberately a tightly constrained allowlist parser,
+# not a token-presence scan (Dot R2 P2: `echo python3 secret_scan.py .`
+# satisfied a presence check while scanning nothing, and a quiet flag
+# belonging to a different command on the same line satisfied a
+# non-quiet grep). Rules:
+#   * Steps are parsed from the YAML structure (step items, their
+#     `if:` / `continue-on-error:` / `shell:` / `run:` keys, and
+#     literal/folded run blocks). This is a constrained subset: any
+#     shape it cannot attribute fails closed for the required
+#     invocations below.
+#   * A required scanner invocation counts only as an actual,
+#     unconditional shell command: a standalone line in a step's run
+#     script, exactly `python3 secret_scan.py ...`, in a step with
+#     no `if:`, no `continue-on-error: true`, and a default/bash/sh
+#     shell; not inside a shell if/for/while/case body, not after an
+#     unconditional `exit`/`return`, not after `set +e` (which would
+#     let a failing scan pass), and not joined to another command
+#     with `&&`/`||`/`;`/`|`/`&` (so `... || true` cannot mask a
+#     failing scan and `false && ...` cannot skip it). Echoing,
+#     printing, or quoting the command does not count.
+#   * Grep-family checks split each run-script line into shell
+#     commands (respecting quotes; boundaries `;`, `&&`, `||`, `|`,
+#     `&`, `$(...)`, backticks, subshell parens) and judge each
+#     command by its own tokens only: flags of a neighbouring
+#     command never satisfy a grep, and tokens after `--` are
+#     operands, not flags.
+
+import shlex
 
 _GREP_WORDS = {"grep", "egrep", "fgrep", "rg", "ripgrep"}
 _FLAG_CLUSTER = re.compile(r"^-([A-Za-z]+)$")
 _USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)\s*(?:#.*)?$")
 _PINNED = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+_STEP_ITEM = re.compile(
+    r"^(\s*)- (name|uses|run|id|if|env|with|shell|continue-on-error):"
+    r"\s*(.*?)\s*$")
+_STEP_KEY = re.compile(
+    r"^(\s*)(name|uses|run|id|if|env|with|shell|continue-on-error):"
+    r"\s*(.*?)\s*$")
+_REQUIRED = [
+    (["python3", "secret_scan.py", "."],
+     "workflow must unconditionally run: python3 secret_scan.py ."),
+    (["python3", "secret_scan.py", "--self-test"],
+     "workflow must unconditionally run the scanner self-test"),
+    (["python3", "secret_scan.py", "--check-workflow",
+      ".github/workflows/ci.yml"],
+     "workflow must unconditionally run the workflow checker"),
+]
+_COND_OPEN = re.compile(r"^(if|for|while|until|case)\b")
+_COND_CLOSE = re.compile(r"^(fi|done|esac)\b")
 
 
-def check_workflow_text(text):
-    """Return list of (line_number, rule) violations. No line content."""
-    violations = []
-    # Join backslash continuations so flags on continuation lines are
-    # attributed to the invocation that started them.
-    logical = []
-    buf, start = None, 0
-    for lineno, line in enumerate(text.splitlines(), 1):
+def _parse_steps(text):
+    """Return [{keys, run_lines}] for each step item in the workflow.
+
+    run_lines is a list of (line_number, script_line) with backslash
+    continuations joined. Only the constrained subset this repo's
+    workflow uses is understood; anything else simply yields no
+    attributable run lines, which fails the required-invocation
+    checks closed.
+    """
+    lines = text.splitlines()
+    steps = []
+    i = 0
+    while i < len(lines):
+        item = _STEP_ITEM.match(lines[i])
+        if not item:
+            i += 1
+            continue
+        item_indent = len(item.group(1))
+        step = {"keys": {}, "run_lines": []}
+        # The item line itself carries the first key.
+        pending = [(i, item_indent + 2, item.group(2), item.group(3))]
+        i += 1
+        while i < len(lines):
+            line = lines[i]
+            if line.strip() and len(line) - len(line.lstrip()) \
+                    <= item_indent:
+                break
+            key = _STEP_KEY.match(line)
+            if key and len(key.group(1)) == item_indent + 2:
+                pending.append((i, item_indent + 2,
+                                key.group(2), key.group(3)))
+            i += 1
+        for idx, key_indent, name, value in pending:
+            if name != "run":
+                step["keys"][name] = value
+                continue
+            if value in ("|", "|-", "|+", ">", ">-", ">+"):
+                block = []
+                j = idx + 1
+                while j < len(lines):
+                    raw = lines[j]
+                    if raw.strip() and \
+                            len(raw) - len(raw.lstrip()) <= key_indent:
+                        break
+                    block.append((j + 1, raw))
+                    j += 1
+                indents = [len(r) - len(r.lstrip())
+                           for _, r in block if r.strip()]
+                cut = min(indents) if indents else key_indent + 2
+                script = [(n, r[cut:] if len(r) >= cut else "")
+                          for n, r in block]
+                if value.startswith(">"):
+                    joined = " ".join(s.strip() for _, s in script
+                                      if s.strip())
+                    script = [(idx + 1, joined)] if joined else []
+                step["run_lines"].extend(script)
+            elif value:
+                step["run_lines"].append((idx + 1, value))
+        steps.append(step)
+    return steps
+
+
+def _join_continuations(run_lines):
+    out, buf, start = [], None, 0
+    for lineno, line in run_lines:
         if buf is None:
             buf, start = line, lineno
         else:
@@ -178,62 +286,226 @@ def check_workflow_text(text):
         if line.rstrip().endswith("\\"):
             buf = buf.rstrip()[:-1]
             continue
-        logical.append((start, buf))
+        out.append((start, buf))
         buf = None
     if buf is not None:
-        logical.append((start, buf))
+        out.append((start, buf))
+    return out
 
-    # Invocation presence is checked on non-comment lines only, so
-    # commenting the scan step out cannot satisfy the checker.
-    commands = [line.strip() for _, line in logical
-                if not line.strip().startswith("#")]
-    if not any(c == "python3 secret_scan.py ."
-               or c.endswith(" python3 secret_scan.py .") for c in commands):
-        violations.append((0, "workflow must invoke: python3 secret_scan.py ."))
-    if not any("python3 secret_scan.py --self-test" in c for c in commands):
-        violations.append((0, "workflow must invoke the scanner self-test"))
-    if not any("python3 secret_scan.py --check-workflow" in c
-               for c in commands):
-        violations.append((0, "workflow must invoke the workflow checker"))
 
-    for lineno, line in logical:
+def _shell_commands(line):
+    """Split one script line into shell commands (token lists).
+
+    Boundaries outside quotes: ; && || | & $( ` ( ). A `#` comment
+    outside quotes ends the line. Unbalanced quotes yield no
+    commands (fail closed for required invocations; grep checks on
+    such a line are skipped only because it cannot run as written).
+    """
+    parts, buf, quote = [], [], None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;|&("):
+            break
+        two = line[i:i + 2]
+        if two in ("&&", "||", "$("):
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if ch in ";|&()`":
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if quote:
+        return []
+    parts.append("".join(buf))
+    commands = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            tokens = shlex.split(part)
+        except ValueError:
+            return []
+        if tokens:
+            commands.append(tokens)
+    return commands
+
+
+def _executable(tokens):
+    """(basename, arg_tokens) skipping env assignments and prefixes."""
+    idx = 0
+    while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=",
+                                         tokens[idx]):
+        idx += 1
+    while idx < len(tokens) and tokens[idx] in ("command", "exec",
+                                                "sudo", "env"):
+        idx += 1
+        while idx < len(tokens) and re.match(
+                r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
+            idx += 1
+    if idx >= len(tokens):
+        return None, []
+    return tokens[idx].rsplit("/", 1)[-1], tokens[idx + 1:]
+
+
+def _script_lines(step):
+    """Joined run lines with heredoc bodies removed (they are data,
+    not commands, even when a body line spells a required command)."""
+    out = []
+    heredoc = None
+    for lineno, raw in _join_continuations(step["run_lines"]):
+        if heredoc is not None:
+            if raw.strip() == heredoc:
+                heredoc = None
+            continue
+        out.append((lineno, raw))
+        match = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?",
+                          raw)
+        if match and "<<" not in raw[:match.start()].replace(
+                "<<<", ""):
+            heredoc = match.group(1)
+    return out
+
+
+def _required_satisfied(steps):
+    """Set of indexes into _REQUIRED proven to run unconditionally."""
+    satisfied = set()
+    for step in steps:
+        keys = step["keys"]
+        if "if" in keys:
+            continue
+        if keys.get("continue-on-error", "false").lower() != "false":
+            continue
+        if "env" in keys:
+            continue
+        if keys.get("shell", "") not in ("", "bash", "sh"):
+            continue
+        depth = 0
+        reachable = True
+        errexit_off = False
+        shadowed = False
+        for _lineno, raw in _script_lines(step):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            commands = _shell_commands(line)
+            first = commands[0][0] if commands and commands[0] else ""
+            if _COND_CLOSE.match(first):
+                depth = max(0, depth - 1)
+                continue
+            if depth == 0 and reachable and not errexit_off \
+                    and not shadowed and len(commands) == 1:
+                for req_idx, (argv, _rule) in enumerate(_REQUIRED):
+                    if commands[0] == argv:
+                        satisfied.add(req_idx)
+            if _COND_OPEN.match(first) or re.match(
+                    r"^(function\s+)?[A-Za-z_]\w*\s*\(\s*\)\s*\{",
+                    line) or re.match(r"^function\s+[A-Za-z_]\w*\b",
+                                      line):
+                if re.match(r"^(function\s+)?python3\b", line):
+                    shadowed = True
+                depth += 1
+            elif line == "}":
+                depth = max(0, depth - 1)
+            elif depth == 0 and first in ("exit", "return", "exec"):
+                reachable = False
+            elif depth == 0 and commands and len(commands) == 1 \
+                    and commands[0][:2] == ["set", "+e"]:
+                errexit_off = True
+    return satisfied
+
+
+def check_workflow_text(text):
+    """Return list of (line_number, rule) violations. No line content."""
+    violations = []
+    steps = _parse_steps(text)
+    satisfied = _required_satisfied(steps)
+    for req_idx, (_argv, rule) in enumerate(_REQUIRED):
+        if req_idx not in satisfied:
+            violations.append((0, rule))
+
+    in_jobs = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if re.match(r"^jobs:\s*$", line):
+            in_jobs = True
+        elif in_jobs and line.strip() and not line[0].isspace():
+            in_jobs = False
+        if in_jobs and re.match(r"^    if:", line):
+            violations.append((lineno, "conditional job; required "
+                                       "steps must be unconditional"))
+        shell = re.match(r"^\s*-?\s*shell:\s*(\S+)", line)
+        if shell and shell.group(1) not in ("bash", "sh"):
+            violations.append((lineno, "non-bash/sh shell; required "
+                                       "steps must run under bash/sh"))
         uses = _USES.match(line)
         if uses and not _PINNED.match(uses.group(1)):
             violations.append((lineno, "uses: not pinned to a 40-hex SHA"))
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        tokens = re.split(r"[\s;|&()]+", stripped)
-        for idx, tok in enumerate(tokens):
-            word = tok.strip("\"'").rsplit("/", 1)[-1]
-            if word == "git" and idx + 1 < len(tokens) \
-                    and tokens[idx + 1].strip("\"'") == "grep":
-                violations.append((lineno, "git grep prints matches; "
-                                           "use secret_scan.py"))
-                continue
-            if word not in _GREP_WORDS:
-                continue
-            if word in ("rg", "ripgrep"):
-                violations.append((lineno, "ripgrep prints matches; "
-                                           "use secret_scan.py"))
-                continue
-            flags = []
-            long_flags = []
-            for rest in tokens[idx + 1:]:
-                rest = rest.strip("\"'")
-                cluster = _FLAG_CLUSTER.match(rest)
-                if cluster:
-                    flags.extend(cluster.group(1))
-                elif rest.startswith("--"):
-                    long_flags.append(rest[2:].split("=", 1)[0])
-            if "r" in flags or "R" in flags or "recursive" in long_flags \
-                    or "directories" in long_flags:
-                violations.append((lineno, "recursive grep in workflow; "
-                                           "use secret_scan.py"))
-            if "q" not in flags and "quiet" not in long_flags \
-                    and "silent" not in long_flags:
-                violations.append((lineno, "grep without -q prints "
-                                           "matching lines"))
+
+    for step in steps:
+        for lineno, raw in _script_lines(step):
+            for tokens in _shell_commands(raw.strip()):
+                word, args = _executable(tokens)
+                if word == "git" and args and args[0] == "grep":
+                    violations.append(
+                        (lineno, "git grep prints matches; "
+                                 "use secret_scan.py"))
+                    continue
+                if word not in _GREP_WORDS:
+                    continue
+                if word in ("rg", "ripgrep"):
+                    violations.append(
+                        (lineno, "ripgrep prints matches; "
+                                 "use secret_scan.py"))
+                    continue
+                flags, long_flags = [], []
+                skip_next = False
+                for tok in args:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if tok == "--":
+                        break
+                    cluster = _FLAG_CLUSTER.match(tok)
+                    if cluster:
+                        letters = cluster.group(1)
+                        flags.extend(letters)
+                        # -e/-f take an argument: the rest of the
+                        # cluster, or the next token.
+                        for pos, letter in enumerate(letters):
+                            if letter in "ef":
+                                if pos == len(letters) - 1:
+                                    skip_next = True
+                                break
+                    elif tok.startswith("--"):
+                        long_flags.append(tok[2:].split("=", 1)[0])
+                if "r" in flags or "R" in flags \
+                        or "recursive" in long_flags \
+                        or "directories" in long_flags:
+                    violations.append(
+                        (lineno, "recursive grep in workflow; "
+                                 "use secret_scan.py"))
+                if "q" not in flags and "quiet" not in long_flags \
+                        and "silent" not in long_flags:
+                    violations.append(
+                        (lineno, "grep without -q prints "
+                                 "matching lines"))
     return violations
 
 
@@ -380,7 +652,7 @@ def run_self_test():
             "  - uses: actions/checkout@" + "a" * 40,
             "  - run: grep -q needle file.txt",
             "  - run: grep -Eq 'x{40}' file.txt",
-            "  - run: python3 secret_scan.py --check-workflow ci.yml",
+            "  - run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml",
             "  - run: python3 secret_scan.py --self-test",
             "  - run: python3 secret_scan.py .",
         ])
@@ -418,6 +690,79 @@ def run_self_test():
                                  "# - run: python3 secret_scan.py .")
         check("workflow commented scan rejected",
               bool(check_workflow_text(commented)))
+
+        # Dot R2 mutations: token presence is not execution, and a
+        # neighbouring command's flags do not quiet a grep.
+        scan_cmd = "python3 secret_scan.py ."
+        mutations = [
+            ("echo scan", good.replace(scan_cmd, "echo " + scan_cmd)),
+            ("printf scan",
+             good.replace(scan_cmd, "printf '%s' '" + scan_cmd + "'")),
+            ("quoted scan", good.replace(scan_cmd, "'" + scan_cmd + "'")),
+            ("scan or true", good.replace(scan_cmd, scan_cmd + " || true")),
+            ("false and scan",
+             good.replace(scan_cmd, "false && " + scan_cmd)),
+            ("scan joined", good.replace(scan_cmd, "true; " + scan_cmd)),
+            ("echo self-test", good.replace(
+                "python3 secret_scan.py --self-test",
+                "echo python3 secret_scan.py --self-test")),
+            ("echo checker", good.replace(
+                "python3 secret_scan.py --check-workflow",
+                "echo python3 secret_scan.py --check-workflow")),
+            ("conditional step", good.replace(
+                "  - run: " + scan_cmd,
+                "  - if: 'false'\n    run: " + scan_cmd)),
+            ("continue on error", good.replace(
+                "  - run: " + scan_cmd,
+                "  - continue-on-error: true\n    run: " + scan_cmd)),
+            ("shell conditional", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      if false; then\n        "
+                + scan_cmd + "\n      fi")),
+            ("exit before scan", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      exit 0\n      " + scan_cmd)),
+            ("set plus e", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      set +e\n      " + scan_cmd)),
+            ("quiet neighbour after",
+             good + "\n  - run: " + g + " 'pat' file.txt; echo -q"),
+            ("quiet neighbour before",
+             good + "\n  - run: echo -q && " + g + " 'pat' file.txt"),
+            ("second grep nonquiet",
+             good + "\n  - run: " + g + " -q 'a' f; " + g + " 'b' f"),
+            ("quiet as operand",
+             good + "\n  - run: " + g + " 'pat' -- -q"),
+            ("quiet as pattern",
+             good + "\n  - run: " + g + " -e -q file.txt"),
+            ("heredoc scan", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      cat <<EOF\n      " + scan_cmd
+                + "\n      EOF")),
+            ("function scan", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      f() {\n        " + scan_cmd
+                + "\n      }")),
+            ("python3 shadow", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      python3() { true; }\n      "
+                + scan_cmd)),
+            ("continue expression", good.replace(
+                "  - run: " + scan_cmd,
+                "  - continue-on-error: ${{ true }}\n    run: "
+                + scan_cmd)),
+            ("job conditional",
+             "jobs:\n  checks:\n    if: 'false'\n    " + good),
+        ]
+        for name, mutated in mutations:
+            check("workflow mutation %s rejected" % name,
+                  bool(check_workflow_text(mutated)))
+        # A block-scalar step with the exact commands still passes.
+        block = good.replace(
+            "  - run: " + scan_cmd,
+            "  - name: scan\n    run: |\n      " + scan_cmd)
+        check("workflow block scan accepted",
+              check_workflow_text(block) == [])
 
     if failures:
         print("self-test FAILED: %s" % ", ".join(failures))
