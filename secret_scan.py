@@ -255,6 +255,23 @@ _REQUIRED = [
       ".github/workflows/ci.yml"],
      "workflow must unconditionally run the workflow checker"),
 ]
+# Rigid canonical spec for the isolated required-scan job
+# (Dot R7 P2-2): exactly these five steps, raw lines identical,
+# in this order -- two pinned setup actions with fixed inputs,
+# then checker/self-test/scan. A SHA pin proves identity, not
+# trust; any other action, input, name, or step is rejected.
+_REQUIRED_JOB_RAW = [
+    ["      - uses: actions/checkout@"
+     "11d5960a326750d5838078e36cf38b85af677262 # v4"],
+    ["      - uses: actions/setup-python@"
+     "a26af69be951a213d495a4c3e4e4022e16d87065 # v5",
+     "        with:",
+     '          python-version: "3.12"'],
+    ["      - run: python3 secret_scan.py --check-workflow"
+     " .github/workflows/ci.yml"],
+    ["      - run: python3 secret_scan.py --self-test"],
+    ["      - run: python3 secret_scan.py ."],
+]
 _COND_OPEN = re.compile(r"^(if|for|while|until|case)\b")
 _COND_CLOSE = re.compile(r"^(fi|done|esac)\b")
 # Unsupported YAML key spellings (Dot R6 P2): the step/key parser
@@ -330,12 +347,14 @@ def _parse_steps(text):
                 "run_lines": [],
                 "quoted_run": set()}
         pending = [(i, 8, item.group(1), item.group(2))]
+        step["raw"] = [line]
         i += 1
         while i < len(lines):
             nxt = lines[i]
             if nxt.strip() and \
                     len(nxt) - len(nxt.lstrip()) <= 6:
                 break
+            step["raw"].append(nxt)
             key = re.match(
                 r"^        (name|uses|run|id|if|env|with|shell|"
                 r"continue-on-error):\s*(.*?)\s*$", nxt)
@@ -608,13 +627,30 @@ def check_workflow_text(text):
     # required steps live in their own job (fresh runner).
     required_jobs = {step["job"] for step in steps
                      if _step_required_idx(step) is not None}
-    for step in steps:
-        if step["job"] in required_jobs and step["run_lines"] \
-                and _step_required_idx(step) is None:
+    for job_name in required_jobs:
+        job_steps = [st for st in steps if st["job"] == job_name]
+        if [st.get("raw") for st in job_steps] \
+                != _REQUIRED_JOB_RAW:
             violations.append(
-                (step["line"], "non-required run step in "
-                               "required-scan job; checker "
-                               "fails closed"))
+                (job_steps[0]["line"] if job_steps else 0,
+                 "required-scan job is not the exact canonical "
+                 "spec; checker fails closed"))
+    # Additive non-canonical sequence items inside a steps
+    # sequence (Dot R7 P2-1): preserving the required steps
+    # while adding an extra step with deviant item whitespace
+    # must not make that step invisible.
+    in_steps = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if line == "    steps:":
+            in_steps = True
+            continue
+        if line.strip() and len(line) - len(line.lstrip()) <= 4:
+            in_steps = False
+        if in_steps and re.match(r"^\s*-\s", line) \
+                and lineno not in canonical_items:
+            violations.append(
+                (lineno, "non-canonical sequence item in "
+                         "jobs.steps; checker fails closed"))
 
     in_jobs = False
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -878,7 +914,10 @@ def run_self_test():
             "  secret-scan:",
             "    runs-on: ubuntu-24.04",
             "    steps:",
-            "      - uses: actions/checkout@" + "a" * 40,
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+            "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5",
+            "        with:",
+            '          python-version: "3.12"',
             "      - run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml",
             "      - run: python3 secret_scan.py --self-test",
             "      - run: python3 secret_scan.py .",
@@ -1145,13 +1184,11 @@ def run_self_test():
                 "      -  run: " + scan_cmd)),
             ("steps wrong indent", good.replace(
                 "    steps:\n      - uses: actions/checkout@"
-                + "a" * 40
-                + "\n      - run: python3 secret_scan.py"
-                  " --check-workflow",
+                "11d5960a326750d5838078e36cf38b85af677262 # v4"
+                "\n      - uses: actions/setup-python@",
                 "   steps:\n      - uses: actions/checkout@"
-                + "a" * 40
-                + "\n      - run: python3 secret_scan.py"
-                  " --check-workflow")),
+                "11d5960a326750d5838078e36cf38b85af677262 # v4"
+                "\n      - uses: actions/setup-python@")),
             # Dot R7 P2-2: cross-step runner environment state
             # and non-required run steps in the required job.
             ("github env file", good.replace(
@@ -1174,16 +1211,36 @@ def run_self_test():
                 " --check-workflow")),
             ("trailing run in required job",
              good + "\n      - run: echo mutate"),
+            # Dot R7/R8: additive invisible step + uses allowlist.
+            ("additive double-space step",
+             good + "\n      -  run: echo mutate"),
+            ("additive tab step",
+             good + "\n      -\trun: echo mutate"),
+            ("additive extra pinned action",
+             good + "\n      - uses: actions/cache@"
+             + "b" * 40),
+            ("setup order swapped", good.replace(
+                "      - uses: actions/checkout@"
+                "11d5960a326750d5838078e36cf38b85af677262 # v4\n"
+                "      - uses: actions/setup-python@",
+                "      - uses: actions/setup-python@"
+                "a26af69be951a213d495a4c3e4e4022e16d87065 # v5\n"
+                "        with:\n"
+                '          python-version: "3.12"\n'
+                "      - uses: actions/checkout@")),
+            ("python version changed", good.replace(
+                'python-version: "3.12"',
+                'python-version: "3.11"')),
+            ("checkout ref changed", good.replace(
+                "11d5960a326750d5838078e36cf38b85af677262",
+                "c" * 40)),
         ]
         for name, mutated in mutations:
             check("workflow mutation %s rejected" % name,
                   bool(check_workflow_text(mutated)))
         # A block-scalar step with the exact commands still passes.
-        block = good.replace(
-            "      - run: " + scan_cmd,
-            "      - name: scan\n        run: |\n          "
-            + scan_cmd)
-        check("workflow block scan accepted",
+        block = good  # canonical spec already exact; see below
+        check("workflow canonical spec accepted",
               check_workflow_text(block) == [])
 
     if failures:

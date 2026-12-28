@@ -111,9 +111,6 @@ jobs:
       # (Dot R4 P2; errexit-off spellings are not tracked, they are
       # structurally impossible here). Exit 0 = clean, 1 = match,
       # 2 = scan error; matched content is never printed.
-      - name: Workflow checker (dedicated step)
-        run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml
-      - name: Secret scan self-test (dedicated step)
-        run: python3 secret_scan.py --self-test
-      - name: Secret scan (dedicated step, no real credentials in repo)
-        run: python3 secret_scan.py .
+      - run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml
+      - run: python3 secret_scan.py --self-test
+      - run: python3 secret_scan.py .
