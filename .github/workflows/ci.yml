@@ -85,7 +85,6 @@ jobs:
           # file, so the check cannot self-match the way searching
           # ci.yml for its own pattern did. Text assertions below use
           # secret_scan.py --require-text, which never prints matches.
-          python3 secret_scan.py --check-workflow .github/workflows/ci.yml
           python3 secret_scan.py --require-text README.md "0.0.24"
           python3 secret_scan.py --require-text README.md "65b46083"
           python3 secret_scan.py --require-text-i AGENTS.md "spike"
@@ -95,11 +94,14 @@ jobs:
             python3 secret_scan.py --require-text README.md "$code" || { echo "error code $code undocumented"; exit 1; }
             python3 secret_scan.py --require-text main.blood "$code" || { echo "error code $code not in main.blood"; exit 1; }
           done
-      - name: Secret scan (no real credentials in repo)
-        run: |
-          # Self-test first (synthetic matching/clean/error fixtures,
-          # asserting no marker is ever printed), then scan the tree.
-          # Exit 0 = clean, 1 = match, 2 = scan error; errors and
-          # matches both fail, matched content is never printed.
-          python3 secret_scan.py --self-test
-          python3 secret_scan.py .
+      # Dedicated single-command steps: no shell state change in
+      # the same step can mask a failing scanner/checker/self-test
+      # (Dot R4 P2; errexit-off spellings are not tracked, they are
+      # structurally impossible here). Exit 0 = clean, 1 = match,
+      # 2 = scan error; matched content is never printed.
+      - name: Workflow checker (dedicated step)
+        run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml
+      - name: Secret scan self-test (dedicated step)
+        run: python3 secret_scan.py --self-test
+      - name: Secret scan (dedicated step, no real credentials in repo)
+        run: python3 secret_scan.py .

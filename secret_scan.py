@@ -447,51 +447,40 @@ def _script_lines(step, include_heredoc=False):
 
 
 def _required_satisfied(steps):
-    """Set of indexes into _REQUIRED proven to run unconditionally."""
+    """Set of indexes into _REQUIRED proven to run unconditionally.
+
+    Dedicated-step allowlist (Dot R4 P2): a required invocation
+    counts only when it is the sole non-comment command in its
+    step. Tracking shell state instead is fail-open -- errexit can
+    be disabled by many equivalent spellings (set +e, set +ex,
+    set +o errexit, ...), and any missed spelling would let a
+    failing scanner be masked by a later successful command.
+    Each step is a fresh shell, so state changes in other steps
+    cannot affect a dedicated step; env/defaults/working-directory
+    injection is rejected in check_workflow_text.
+    """
     satisfied = set()
     for step in steps:
         keys = step["keys"]
-        if "if" in keys:
+        if "if" in keys or "env" in keys:
             continue
         if keys.get("continue-on-error", "false").lower() != "false":
             continue
-        if "env" in keys:
-            continue
         if keys.get("shell", "") not in ("", "bash", "sh"):
             continue
-        depth = 0
-        reachable = True
-        errexit_off = False
-        shadowed = False
-        for lineno, raw in _script_lines(step):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            commands = _shell_commands(line) or []
-            first = commands[0][0] if commands and commands[0] else ""
-            if _COND_CLOSE.match(first):
-                depth = max(0, depth - 1)
-                continue
-            if depth == 0 and reachable and not errexit_off \
-                    and not shadowed and len(commands) == 1 \
-                    and lineno not in step.get("quoted_run", ()):
-                for req_idx, (argv, _rule) in enumerate(_REQUIRED):
-                    if commands[0] == argv:
-                        satisfied.add(req_idx)
-            if _COND_OPEN.match(first) or re.match(
-                    r"^(function\s+)?[A-Za-z_]\w*\s*\(\s*\)\s*\{",
-                    line) or re.match(r"^function\s+[A-Za-z_]\w*\b",
-                                      line):
-                if re.match(r"^(function\s+)?python3\b", line):
-                    shadowed = True
-                depth += 1
-            elif line == "}":
-                depth = max(0, depth - 1)
-            elif depth == 0 and first in ("exit", "return", "exec"):
-                reachable = False
-            elif depth == 0 and commands and len(commands) == 1 \
-                    and commands[0][:2] == ["set", "+e"]:
-                errexit_off = True
+        lines = [(n, r.strip()) for n, r in _script_lines(step)
+                 if r.strip() and not r.strip().startswith("#")]
+        if len(lines) != 1:
+            continue
+        lineno, line = lines[0]
+        if lineno in step.get("quoted_run", ()):
+            continue
+        commands = _shell_commands(line)
+        if not commands or len(commands) != 1:
+            continue
+        for req_idx, (argv, _rule) in enumerate(_REQUIRED):
+            if commands[0] == argv:
+                satisfied.add(req_idx)
     return satisfied
 
 
@@ -513,7 +502,17 @@ def check_workflow_text(text):
         if in_jobs and re.match(r"^    if:", line):
             violations.append((lineno, "conditional job; required "
                                        "steps must be unconditional"))
-        shell = re.match(r"^\s*-?\s*shell:\s*(\S+)", line)
+        if re.match(r"^\s*-?\s*(env|defaults|working-directory):", line):
+            violations.append((lineno, "env/defaults/working-directory "
+                                       "injection; checker fails closed"))
+        if re.match(r"^\s*-?\s*if:", line):
+            violations.append((lineno, "conditional if:; required "
+                                       "steps must be unconditional"))
+        coe = re.match(r"^\s*-?\s*continue-on-error:\s*(\S+)", line)
+        if coe and coe.group(1).lower() != "false":
+            violations.append((lineno, "continue-on-error; required "
+                                       "steps must fail the job"))
+        shell = re.match(r"^\s*-?\s*shell:\s*(.+?)\s*$", line)
         if shell and shell.group(1) not in ("bash", "sh"):
             violations.append((lineno, "non-bash/sh shell; required "
                                        "steps must run under bash/sh"))
@@ -670,6 +669,10 @@ def run_self_test():
         # Error fixtures fail closed (exit 2), still no marker output.
         rc, out = invoke([os.path.join(tmp, "does-not-exist")])
         check("missing root exits 2", rc == 2)
+        # Harmless nonzero fixture: a dedicated step running this
+        # invocation must fail the job (exit 1), never pass.
+        rc, out = invoke([os.path.join(tmp, "match0")])
+        check("scanner nonzero on harmless fixture", rc == 1)
 
         linkcase = os.path.join(tmp, "brokenlink")
         os.makedirs(linkcase)
@@ -835,6 +838,26 @@ def run_self_test():
             ("set plus e", good.replace(
                 "  - run: " + scan_cmd,
                 "  - run: |\n      set +e\n      " + scan_cmd)),
+            ("set plus o errexit", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      set +o errexit\n      " + scan_cmd)),
+            ("set plus ex", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      set +ex\n      " + scan_cmd)),
+            ("set plus xe", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      set +xe\n      " + scan_cmd)),
+            ("scan then true", good.replace(
+                "  - run: " + scan_cmd,
+                "  - run: |\n      " + scan_cmd + "\n      true")),
+            ("env injection", good + "\n    env:\n      BASH_ENV: x.sh"),
+            ("defaults injection", good + "\ndefaults:\n  run:\n    shell: bash"),
+            ("working-directory", good.replace(
+                "  - run: " + scan_cmd,
+                "  - working-directory: /tmp\n    run: " + scan_cmd)),
+            ("shell with args", good.replace(
+                "  - run: " + scan_cmd,
+                "  - shell: bash -e {0}\n    run: " + scan_cmd)),
             ("quiet neighbour after",
              good + "\n  - run: " + g + " 'pat' file.txt; echo -q"),
             ("quiet neighbour before",
