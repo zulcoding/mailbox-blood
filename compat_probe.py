@@ -1432,6 +1432,14 @@ class _ProtocolSpawn(RuntimeError):
     first-response defect disappear."""
 
 
+def db_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None  # A newly created empty file is a detectable change.
+
+
 class Spawned:
     """Disposable dummy instance on a free loopback port.
 
@@ -1473,8 +1481,11 @@ class Spawned:
             else "dummy-" + secrets.token_hex(16)
         self.owns_data = data is None
         if data is None:
-            fd, data = tempfile.mkstemp(suffix=".jsonl")
+            # Reserve a unique name; first storage access needs the
+            # database path to be absent, not an existing empty file.
+            fd, data = tempfile.mkstemp(suffix=".db")
             os.close(fd)
+            os.unlink(data)
         self.data = data
         self.proc = None
         self.port = None
@@ -1495,7 +1506,8 @@ class Spawned:
             raise
 
     def _unlink(self):
-        for path in (self.data, self.data + ".sessions"):
+        for path in (self.data, self.data + ".sessions",
+                     self.data + "-wal", self.data + "-shm"):
             try:
                 if os.path.isdir(path):
                     os.rmdir(path)
@@ -1511,6 +1523,7 @@ class Spawned:
             env = dict(os.environ)
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
+            env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
             env.update(MAILBOX_BLOOD_TOKEN=self.token,
                        MAILBOX_BLOOD_DATA=self.data,
                        MAILBOX_BLOOD_PORT=str(self.port),
@@ -1656,8 +1669,7 @@ def identity_probe(binary):
     try:
         with open(occupier.data + ".sessions", "rb") as f:
             before = f.read()
-        with open(occupier.data, "rb") as f:
-            data_before = f.read()
+        data_before = db_bytes(occupier.data)
         real_free_port = free_port
         calls = [0]
 
@@ -1673,8 +1685,7 @@ def identity_probe(binary):
         try:
             with open(occupier.data + ".sessions", "rb") as f:
                 after = f.read()
-            with open(occupier.data, "rb") as f:
-                data_after = f.read()
+            data_after = db_bytes(occupier.data)
             check("[identity] occupied port retries, occupier untouched",
                   victim.port != occupier.port and after == before
                   and data_after == data_before
@@ -1691,8 +1702,7 @@ def identity_probe(binary):
                 occupier.port, victim.token).initialize("2025-06-18")
             with open(occupier.data + ".sessions", "rb") as f:
                 after = f.read()
-            with open(occupier.data, "rb") as f:
-                data_after = f.read()
+            data_after = db_bytes(occupier.data)
             check("[identity] replacement without spawn token "
                   "cannot be written (401, files unchanged)",
                   status == 401 and no_issuance_ok(hh)
@@ -1721,8 +1731,7 @@ def identity_probe(binary):
         try:
             with open(occupier.data + ".sessions", "rb") as f:
                 after = f.read()
-            with open(occupier.data, "rb") as f:
-                data_after = f.read()
+            data_after = db_bytes(occupier.data)
             check("[identity] delayed child (0.8s) vs occupier: "
                   "untouched, retries on own port",
                   delayed.port != occupier.port and after == before
@@ -1737,9 +1746,17 @@ def identity_probe(binary):
         captured = {}
         real_wait = Spawned._wait_identity
 
+        def seed_cleanup_files(data):
+            # Failure is injected before initialize creates any files.
+            paths = (data, data + ".sessions")
+            for path in paths:
+                with open(path, "wb") as f:
+                    f.write(b"dummy cleanup fixture")
+            return paths
+
         def interrupting_wait(self):
             captured["proc"] = self.proc
-            captured["data"] = self.data
+            captured["files"] = seed_cleanup_files(self.data)
             captured["registered"] = self in _LIVE_SPAWNED
             raise KeyboardInterrupt
 
@@ -1755,8 +1772,8 @@ def identity_probe(binary):
               "removes fixtures, unregisters",
               interrupted and captured.get("registered")
               and captured["proc"].poll() is not None
-              and not os.path.exists(captured["data"])
-              and not os.path.exists(captured["data"] + ".sessions"))
+              and all(srv.proc is not captured["proc"] for srv in _LIVE_SPAWNED)
+              and not any(os.path.exists(p) for p in captured["files"]))
         # SIGINT delivered after the real child launches but
         # before Popen returns: SIGINT is blocked across spawn
         # until the handle is stored, so the pending interrupt
@@ -1765,6 +1782,7 @@ def identity_probe(binary):
         real_popen = subprocess.Popen
 
         def interrupting_popen(*args, **kwargs):
+            captured2["files"] = seed_cleanup_files(kwargs["env"]["MAILBOX_BLOOD_DATA"])
             proc = real_popen(*args, **kwargs)
             captured2["proc"] = proc
             os.kill(os.getpid(), signal.SIGINT)
@@ -1789,9 +1807,10 @@ def identity_probe(binary):
             signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
             signal.signal(signal.SIGINT, prev_handler)
         check("[identity] SIGINT before Popen returns kills child, "
-              "unregisters (no orphan)",
+              "removes fixtures, unregisters (no orphan)",
               interrupted2 and "proc" in captured2
               and captured2["proc"].poll() is not None
+              and not any(os.path.exists(p) for p in captured2["files"])
               and all(srv.proc is not captured2["proc"]
                       for srv in _LIVE_SPAWNED))
         # First-response-only protocol mutation: corrupt ONLY the
@@ -2076,8 +2095,7 @@ def store_failure_probe(binary):
             # post notification must NOT execute against the
             # unvalidated session (ghost inbox + message file
             # byte-identical below).
-            with open(srv.data, "rb") as f:
-                messages_before = f.read()
+            messages_before = db_bytes(srv.data)
             status, h, data = cli.call("POST", body=[
                 {"jsonrpc": "2.0", "method": "tools/call",
                  "params": {"name": "post_message",
@@ -2112,8 +2130,7 @@ def store_failure_probe(binary):
             "arguments": {"recipient": "store-ghost", "limit": 10}},
             headers=session_headers(sid))
         ghost = tool_text_json(resp)
-        with open(srv.data, "rb") as f:
-            messages_after = f.read()
+        messages_after = db_bytes(srv.data)
         check("[store] batch healthy after recovery (ids correlated); "
               "broken-store notification post never executed",
               status == 200 and json_media_ok(h_batch)
@@ -2321,16 +2338,14 @@ def _replacement_handoff(binary, srv, token):
     orig_port, orig_data = srv.port, srv.data
     with open(orig_data + ".sessions", "rb") as f:
         orig_sessions = f.read()
-    with open(orig_data, "rb") as f:
-        orig_messages = f.read()
+    orig_messages = db_bytes(orig_data)
     replacement = None
     try:
         srv.stop(cleanup=False)
         replacement = Spawned(binary, strict=False, port=orig_port)
         with open(replacement.data + ".sessions", "rb") as f:
             repl_sessions = f.read()
-        with open(replacement.data, "rb") as f:
-            repl_messages = f.read()
+        repl_messages = db_bytes(replacement.data)
         run = subprocess.run(
             [sys.executable, os.path.abspath(__file__),
              "--expect-unauthorized",
@@ -2338,12 +2353,10 @@ def _replacement_handoff(binary, srv, token):
             capture_output=True, text=True, timeout=180)
         with open(replacement.data + ".sessions", "rb") as f:
             repl_sessions_after = f.read()
-        with open(replacement.data, "rb") as f:
-            repl_messages_after = f.read()
+        repl_messages_after = db_bytes(replacement.data)
         with open(orig_data + ".sessions", "rb") as f:
             orig_sessions_after = f.read()
-        with open(orig_data, "rb") as f:
-            orig_messages_after = f.read()
+        orig_messages_after = db_bytes(orig_data)
         return {"replacement": replacement, "run": run,
                 "orig_sessions": orig_sessions,
                 "orig_messages": orig_messages,
@@ -2436,8 +2449,7 @@ def url_mode_probe(binary, expected_checks):
         # live dummy instance's files stay byte-identical too.
         with open(srv.data + ".sessions", "rb") as f:
             sessions_before = f.read()
-        with open(srv.data, "rb") as f:
-            data_before = f.read()
+        data_before = db_bytes(srv.data)
         listener = CountingListener()
         try:
             cport = listener.port
@@ -2474,8 +2486,7 @@ def url_mode_probe(binary, expected_checks):
             connections = listener.close()
         with open(srv.data + ".sessions", "rb") as f:
             sessions_after = f.read()
-        with open(srv.data, "rb") as f:
-            data_after = f.read()
+        data_after = db_bytes(srv.data)
         check("[url-mode] rejected targets sent zero requests "
               "(counting listener + files byte-identical)",
               connections == 0

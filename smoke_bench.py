@@ -2,18 +2,19 @@
 """Smoke + bench for mailbox-blood (JSON-RPC 2.0 + live SSE). Stdlib only.
 
 Usage:
-  smoke_bench.py --seed <data_file>         write 1000-message bob fixture
+  smoke_bench.py --seed <jsonl_file>        write 1000-message bob fixture
   smoke_bench.py [base_url] [token] [n]     full smoke, SSE live, bench c1+c10
   smoke_bench.py --persist-check [base_url] [token]
       after a restart: the smoke message must still be readable + acked
 
 Server must run with MAILBOX_BLOOD_HEARTBEAT_MS=1000 (heartbeat assert
-waits 3s) and MAILBOX_BLOOD_DATA pointing at the seeded fixture file.
+waits 3s), MAILBOX_BLOOD_DATA pointing at a fresh database path and
+MAILBOX_BLOOD_IMPORT_JSONL pointing at the seeded JSONL fixture.
 
 Defaults: http://127.0.0.1:18110 dummy-token 1000
-Bench fixture: server data file pre-seeded with 1000 messages to bob,
-body 64B (see README). Read/list bench runs before post bench so the
-fixture stays ~1000 lines for reads.
+Bench fixture: 1000 messages to bob, body 64B, imported from JSONL
+into bsqlite before the run (see README/BENCH.md). Read/list bench
+runs before post bench so the fixture stays ~1000 rows for reads.
 """
 import http.client
 import json

@@ -1,4 +1,10 @@
 mailbox.jsonl
+mailbox.db
+mailbox.db-wal
+mailbox.db-shm
+mailbox.db.sessions
+*.db-wal
+*.db-shm
 mailbox-blood
 *.log
 package.lock

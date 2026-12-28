@@ -1,14 +1,14 @@
 namespace mb
 
 // mailbox-blood: MCP over HTTP (JSON-RPC 2.0) + live SSE, hand-rolled on
-// pkg/http Exchange/SseHub. Spike only; dummy token; JSONL storage.
+// pkg/http Exchange/SseHub. Spike only; dummy token; pkg/bsqlite storage.
 
 fn token() -> str needs { std.sys.Env } {
     std.sys.Env.var("MAILBOX_BLOOD_TOKEN") ?? "dummy-token"
 }
 
 fn data_path() -> str needs { std.sys.Env } {
-    std.sys.Env.var("MAILBOX_BLOOD_DATA") ?? "mailbox.jsonl"
+    std.sys.Env.var("MAILBOX_BLOOD_DATA") ?? "mailbox.db"
 }
 
 fn port() -> u16 needs { std.sys.Env } {
@@ -17,28 +17,51 @@ fn port() -> u16 needs { std.sys.Env } {
     if n > 0 && n < 65536 { n.to_u16() } else { 18110 }
 }
 
-// ---------- storage (append-only JSONL; ack = {"ack":<id>} record) ----------
 
-// .None = storage unreadable (e.g. torn mid-UTF-8 tail makes read_text
-// fail Malformed): callers must fail closed (-32603), never treat it as
-// an empty mailbox and reuse ids. Missing file = genuinely empty.
-fn read_all() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let present = try { std.sys.Fs.exists(data_path())? } catch { _ => return .None }
-    if !present {
-        return .Some("")
-    }
-    try { .Some(std.sys.Fs.read_text(data_path())?) } catch { _ => .None }
+// ---------- storage (pkg/bsqlite, WAL; JSONL is import-only) ----------
+//
+// MAILBOX_BLOOD_DATA is the SQLite database path (default
+// mailbox.db). MAILBOX_BLOOD_IMPORT_JSONL optionally names a legacy
+// JSONL file imported once into a fresh database (see maybe_import).
+// Every tool call opens its own connection: reads use a read-only
+// connection (an absent database with no WAL sidecars reads as an
+// empty mailbox), writes use open_rw. That keeps
+// the old re-read-per-request semantics -- external corruption fails
+// closed with -32603 instead of reading as empty, and restoring the
+// file recovers -- at the cost of bsqlite admission per call, which
+// the bench in BENCH.md measures. The handler is serialized, and
+// write transactions are BEGIN IMMEDIATE, so id allocation from the
+// meta counter is atomic against other processes too.
+//
+// Schema: messages(id PK, sender, recipient, subject, body, acked),
+// acks(id PK) for ack records (including ack-before-message imports
+// whose id must never be reused), meta(key PK, value) holding the
+// next_id counter and the import marker. messages.acked is the
+// denormalized flag maintained in the same transaction as the acks
+// row; indexes cover recipient+id and recipient+acked+id (unread).
+
+fn import_path() -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("MAILBOX_BLOOD_IMPORT_JSONL") ?? return .None
+    if raw.len() == 0 { .None } else { .Some(raw) }
 }
 
-// Classify one JSONL line consistently everywhere (load, ack, allocator):
-// (valid, ack_id, msg_id). A message must be a JSON object covering the
-// whole line with id>0 and string sender/recipient/subject/body. An ack
-// record is an object with ack>0 and no message id; whitespace variants
-// like {"ack" : 1} parse the same as {"ack":1}. Anything else is invalid
-// (e.g. a torn final line from a crashed append).
+struct Stored {
+    id: u64,
+    sender: str,
+    recipient: str,
+    subject: str,
+    body: str,
+    acked: bool,
+}
+
+// Classify one legacy JSONL line for import: (valid, ack_id, msg_id).
+// A message must be a JSON object covering the whole line with id>0
+// and string sender/recipient/subject/body; an ack record is an
+// object with ack>0 and no message id. Whitespace variants like
+// {"ack" : 1} and outer whitespace around the object parse the same
+// as the canonical forms (the old JSONL reader accepted both).
+// Anything else is invalid and fails the whole import.
 fn classify(line_in: str) -> (bool, u64, u64) {
-    // Trim outer whitespace: a restored record may carry spaces/tabs/CR
-    // around the JSON object; it must stay readable and reserve its id.
     let lo: u64 = 0
     let hi: u64 = line_in.len()
     while lo < hi && (line_in.byte(lo) == 32 || line_in.byte(lo) == 9 || line_in.byte(lo) == 13) {
@@ -57,128 +80,315 @@ fn classify(line_in: str) -> (bool, u64, u64) {
     if raw.len != line.len() {
         return (false, 0, 0)
     }
-    let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
-    if mid > 0 {
+    let id_field = try { cur.get_field("id")? } catch { _ => return (false, 0, 0) }
+    let ack_field = try { cur.get_field("ack")? } catch { _ => return (false, 0, 0) }
+    if id_field is .Some(id) {
+        let mid = try { id.as_u64()? } catch { _ => return (false, 0, 0) }
+        if mid == 0 || ack_field is .Some(_) {
+            return (false, 0, 0)
+        }
         let ok = req_str(cur, "sender") is .Some(_)
             && req_str(cur, "recipient") is .Some(_)
             && req_str(cur, "subject") is .Some(_)
             && req_str(cur, "body") is .Some(_)
+        // A present-but-non-bool acked is corruption, not false.
+        if field_cursor(cur, "acked") is .Some(ac) {
+            let ak = try { ac.kind()? } catch { _ => return (false, 0, 0) }
+            if !(ak is .Bool) {
+                return (false, 0, 0)
+            }
+        }
         return (ok, 0, if ok { mid } else { 0 })
     }
-    let ack = try { cur.u64_or("ack", 0)? } catch { _ => 0 }
+    let ack = if ack_field is .Some(a) {
+        try { a.as_u64()? } catch { _ => return (false, 0, 0) }
+    } else { 0 }
     if ack > 0 {
         return (true, ack, 0)
     }
     (false, 0, 0)
 }
 
-// Append one record. A damaged (torn) tail is rejected before appending,
-// so a post never reports success for a record glued onto a broken line.
-// A valid final record missing its newline is repaired with a separator.
-fn append_line(line: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let existing = read_all() ?? return false
-    let prefix = ""
-    if existing.len() > 0 && !existing.ends_with("\n") {
-        let tail = existing.clone()
-        let last_nl: i64 = -1
-        let i: u64 = 0
-        while i < existing.len() {
-            if existing.byte(i) == 10 {
-                last_nl = i.to_i64()
-            }
-            i += 1
-        }
-        let start = if last_nl >= 0 { (last_nl + 1).to_u64() } else { 0 }
-        tail = existing[start..existing.len()].clone()
-        let (valid, _, _) = classify(tail)
-        if !valid {
-            return false
-        }
-        prefix = "\n"
-    }
-    try {
-        let fd = std.sys.Fs.open(data_path(), std.sys.OpenHow.Append)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let payload = prefix.clone()
-        payload.push(line)
-        payload.push("\n")
-        std.sys.Fs.write_all(fd, payload)?
-        true
-    } catch { _ => false }
-}
-
-fn lines_of(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for line in text.lines() {
-        if line.len() > 0 {
-            out.push(line.clone())
-        }
-    }
-    out
-}
-
-struct Stored {
-    id: u64,
-    sender: str,
-    recipient: str,
-    subject: str,
-    body: str,
-    acked: bool,
-}
-
-// Parses the whole JSONL file: message records plus {"ack":id} records.
-// Phase 1: matching message lines (raw) + acked ids. Only id/recipient are
-// parsed per line; full field extraction happens for the sliced tail only.
-// filter_recipient "" = all; only_id 0 = all ids.
-fn load_lines(filter_recipient: str, only_id: u64) -> Option<(Vec<str>, Vec<u64>)>
-    needs { std.sys.Fs, std.sys.Env }
-{
-    let lines: Vec<str> = []
-    let acked_ids: Vec<u64> = []
-    let text = read_all() ?? return .None
-    for line in lines_of(text) {
-        let (valid, ack, mid) = classify(line.clone())
-        if !valid {
-            continue
-        }
-        if ack > 0 {
-            acked_ids.push(ack)
-            continue
-        }
-        if mid == 0 || (only_id > 0 && mid != only_id) {
-            continue
-        }
-        let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
-        if filter_recipient.len() > 0 {
-            let to = try { cur.str_or("recipient", "")? } catch { _ => "" }
-            if to != filter_recipient {
-                continue
-            }
-        }
-        lines.push(line.clone())
-    }
-    .Some((lines, acked_ids))
-}
-
-fn stored_of(line: str, acked_ids: Vec<u64>) -> Stored {
+fn stored_of(line: str) -> Stored {
     let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
-    let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
-    let acked = try { cur.bool_or("acked", false)? } catch { _ => false }
-    if !acked {
-        for a in acked_ids {
-            if a == mid {
-                acked = true
-            }
-        }
-    }
     Stored {
-        id: mid,
+        id: try { cur.u64_or("id", 0)? } catch { _ => 0 },
         sender: try { cur.str_or("sender", "")? } catch { _ => "" },
         recipient: try { cur.str_or("recipient", "")? } catch { _ => "" },
         subject: try { cur.str_or("subject", "")? } catch { _ => "" },
         body: try { cur.str_or("body", "")? } catch { _ => "" },
-        acked: acked,
+        acked: try { cur.bool_or("acked", false)? } catch { _ => false },
     }
+}
+
+fn is_blank(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != 32 && b != 9 && b != 13 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let v = rs.cell(row, col) ?? return .None
+    v.as_i64()
+}
+
+fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let v = rs.cell(row, col) ?? return .None
+    v.as_str()
+}
+
+fn meta_get(mut db: bsqlite.Database, key: str) -> Option<str>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rs = db.query_params("SELECT value FROM meta WHERE key = ?", params.view_of())?
+    if rs.len() == 0 {
+        return .None
+    }
+    let value = cell_str(rs, 0, 0) ?? fail bsqlite.Error.Corrupt
+    .Some(value)
+}
+
+fn schema_ready(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ready = db.query(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE (type = 'table' AND name IN ('messages', 'acks', 'meta')) OR (type = 'index' AND name IN ('idx_messages_recipient_id', 'idx_messages_recipient_unread'))")?
+    (cell_i64(ready, 0, 0) ?? 0) == 5 && (meta_get(mut db, "next_id")? is .Some(_))
+}
+
+// Only an absent database may be initialized. Publish the entire
+// schema and next_id together, before switching to WAL (which by
+// itself would publish a present but schema-less database).
+fn prepare_writer(mut db: bsqlite.Database, initialize: bool) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    if !initialize && !(schema_ready(mut db)?) {
+        return false
+    }
+    let _ = db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL")?
+    let sync = db.query("PRAGMA synchronous")?
+    if (cell_i64(sync, 0, 0) ?? -1) != 2 {
+        return false
+    }
+    if initialize {
+        let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+            let _ = tx.exec(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1)));CREATE TABLE acks (id INTEGER PRIMARY KEY);CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);CREATE INDEX idx_messages_recipient_id ON messages (recipient, id);CREATE INDEX idx_messages_recipient_unread ON messages (recipient, acked, id);INSERT INTO meta (key, value) VALUES ('next_id', '1');")?
+            true
+        })?
+    }
+    let mode = db.query("PRAGMA journal_mode=WAL")?
+    (cell_str(mode, 0, 0) ?? "") == "wal"
+}
+
+// One-time legacy JSONL import. Returns 0 = ok (imported now or
+// already imported from this exact path), 1 = import failed (the
+// caller reports a distinct -32603 import error), 2 = storage
+// failure while checking. The import is a single transaction:
+// ids and acked state are preserved, ack-only records land in acks
+// and push the id counter past them, and any torn/invalid line,
+// duplicate message id, oversized id, unreadable file, or a
+// non-empty target without a marker aborts everything -- no
+// partial import, no silently empty mailbox. Re-running with the
+// same path after a successful import is a no-op (marker in meta),
+// so the env can stay set across restarts; pointing it at a
+// different file afterwards fails instead of merging silently.
+struct LegacyImport {
+    messages: Vec<Stored>,
+    ack_ids: Vec<u64>,
+    max_id: u64,
+}
+
+fn parse_import(path: str) -> Option<LegacyImport> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let messages: Vec<Stored> = []
+    let ack_ids: Vec<u64> = []
+    let max_id: u64 = 0
+    for raw_line in text.lines() {
+        let line = raw_line.clone()
+        if is_blank(line.clone()) {
+            continue
+        }
+        let (valid, ack, mid) = classify(line.clone())
+        if !valid {
+            return .None
+        }
+        if ack > 0 {
+            if ack > 9223372036854775807 {
+                return .None
+            }
+            ack_ids.push(ack)
+            if ack > max_id {
+                max_id = ack
+            }
+        } else {
+            if mid > 9223372036854775807 {
+                return .None
+            }
+            let m = stored_of(line)
+            if m.acked {
+                ack_ids.push(m.id)
+            }
+            messages.push(m)
+            if mid > max_id {
+                max_id = mid
+            }
+        }
+    }
+    .Some(LegacyImport { messages: messages, ack_ids: ack_ids, max_id: max_id })
+}
+
+fn maybe_import(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let path = import_path() ?? return 0
+    let marker = try { meta_get(mut db, "imported_from")? } catch { _ => return 2 }
+    if marker is .Some(done) {
+        return if done == path { 0 } else { 1 }
+    }
+    let parsed = parse_import(path.clone())
+    apply_import(mut db, path, parsed)
+}
+
+fn apply_import(mut db: bsqlite.Database, path: str, parsed: Option<LegacyImport>) -> u64
+    needs { std.sys.Fs }
+{
+    try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+            // Parsing can overlap another importer or a post. Only the
+            // marker and emptiness in the locked snapshot authorize writes.
+            let marker = try { meta_get(mut tx, "imported_from")? } catch { _ => return 2 }
+            if marker is .Some(done) {
+                return if done == path { 0 } else { 1 }
+            }
+            let rows = parsed ?? return 1
+            let messages = rows.messages
+            let ack_ids = rows.ack_ids
+            let max_id = rows.max_id
+            let counts = try {
+                tx.query("SELECT (SELECT COUNT(*) FROM messages) + (SELECT COUNT(*) FROM acks)")?
+            } catch { _ => return 2 }
+            let total = cell_i64(counts, 0, 0) ?? return 2
+            if total != 0 {
+                return 1
+            }
+            // Batched bound inserts (100 rows per statement):
+            // placeholders are generated, values are always bound.
+            let start: u64 = 0
+            while start < messages.len() {
+                let end = if start + 100 < messages.len() { start + 100 } else { messages.len() }
+                let sql = "INSERT INTO messages (id, sender, recipient, subject, body, acked) VALUES "
+                let params: Vec<bsqlite.OwnedVal> = []
+                let i = start
+                while i < end {
+                    if i > start {
+                        sql.push(", ")
+                    }
+                    sql.push("(?, ?, ?, ?, ?, ?)")
+                    let m = messages[i]
+                    params.push(bsqlite.OwnedVal.Int(m.id.to_i64()))
+                    params.push(bsqlite.OwnedVal.text(m.sender.clone()))
+                    params.push(bsqlite.OwnedVal.text(m.recipient.clone()))
+                    params.push(bsqlite.OwnedVal.text(m.subject.clone()))
+                    params.push(bsqlite.OwnedVal.text(m.body.clone()))
+                    params.push(bsqlite.OwnedVal.Int(if m.acked { 1 } else { 0 }))
+                    i += 1
+                }
+                let _ = tx.exec_params(sql, params.view_of())?
+                start = end
+            }
+            let astart: u64 = 0
+            while astart < ack_ids.len() {
+                let aend = if astart + 500 < ack_ids.len() { astart + 500 } else { ack_ids.len() }
+                let sql = "INSERT OR IGNORE INTO acks (id) VALUES "
+                let params: Vec<bsqlite.OwnedVal> = []
+                let i = astart
+                while i < aend {
+                    if i > astart {
+                        sql.push(", ")
+                    }
+                    sql.push("(?)")
+                    params.push(bsqlite.OwnedVal.Int(ack_ids[i].to_i64()))
+                    i += 1
+                }
+                let _ = tx.exec_params(sql, params.view_of())?
+                astart = aend
+            }
+            let _ = tx.exec(
+                "UPDATE messages SET acked = 1 WHERE id IN (SELECT id FROM acks)")?
+            let np: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(std.text.show(max_id + 1)),
+            ]
+            let _ = tx.exec_params(
+                "INSERT INTO meta (key, value) VALUES ('next_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                np.view_of())?
+            let ip: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(path.clone())]
+            let _ = tx.exec_params(
+                "INSERT INTO meta (key, value) VALUES ('imported_from', ?)",
+                ip.view_of())?
+            0
+        })?
+    } catch { _ => 1 }
+}
+
+// Open a writer connection with schema ensured and any pending
+// import applied. (code, db): code 0 ok, 1 import failed, 2 storage
+// open/schema failed; db is .Some exactly when code == 0 (a failed
+// connection is closed here, never leaked half-open).
+fn open_writer(existed: bool) -> (u64, Option<bsqlite.Database>)
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let present = data_exists() ?? return (2, .None)
+    if existed && !present { return (2, .None) }
+    let db = try { bsqlite.Database.open_rw(data_path())? }
+        catch { _ => return (2, .None) }
+    // open_rw creates lazily. Recheck before initialization so a newly
+    // appeared main file or orphaned sidecar isn't treated as fresh.
+    let ready = try {
+        let initialize = !present && !(data_exists() ?? fail bsqlite.Error.Corrupt)
+        prepare_writer(mut db, initialize)?
+    } catch { _ => false }
+    if !ready {
+        bsqlite.Database.close(move db)
+        return (2, .None)
+    }
+    let code = maybe_import(mut db)
+    if code != 0 {
+        bsqlite.Database.close(move db)
+        return (code, .None)
+    }
+    (0, .Some(db))
+}
+
+fn populated_main(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => {
+            if e.kind is .NotFound { return false }
+            fail e
+        }
+    }
+    // bsqlite can discard a nonempty WAL beside an empty main on open,
+    // even on the reader path. Only a missing main can be fresh.
+    if !(st.kind is .File) || st.len == 0 { fail std.sys.io(.Invalid, path) }
+    true
+}
+
+// Some(false) means fresh; None means an unusable main, an orphaned
+// sidecar, or a probe failure.
+fn data_exists() -> Option<bool> needs { std.sys.Fs, std.sys.Env } {
+    let path = data_path()
+    try {
+        if populated_main(path)? { return .Some(true) }
+        // An orphaned WAL may hold committed data. Even an orphaned
+        // SHM alone isn't a fresh DB. Recheck main for a concurrent creator.
+        if std.sys.Fs.exists("${path}-wal")? || std.sys.Fs.exists("${path}-shm")? {
+            return if populated_main(path)? { .Some(true) } else { .None }
+        }
+        .Some(false)
+    } catch { _ => .None }
 }
 
 fn msg_json(m: Stored) -> str {
@@ -286,32 +496,139 @@ fn tool_post(id_raw: str, args: std.json.Cursor) -> str
     if sender.len() == 0 || recipient.len() == 0 {
         return rpc_error(id_raw, -32602, "invalid params: sender and recipient must be non-empty")
     }
-    // Allocate from validated ids only, counting ack records too: a
-    // restored {"ack" : 1} with no message must not let the next post
-    // reuse id 1 and inherit that ack.
-    let max_id: u64 = 0
-    let text = read_all() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    for line in lines_of(text) {
-        let (valid, ack, mid) = classify(line)
-        if valid && ack > max_id {
-            max_id = ack
-        }
-        if valid && mid > max_id {
-            max_id = mid
-        }
+    let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    let (code, opened) = open_writer(existed)
+    let db = match opened {
+        .Some(db) => db,
+        .None => return rpc_error(id_raw, -32603,
+            if code == 1 { "internal error: storage import failed" }
+            else if existed { "internal error: storage read failed" }
+            else { "internal error: storage write failed" }),
     }
-    let next_id = max_id + 1
+    // Allocate the id from the meta counter inside the same
+    // BEGIN IMMEDIATE transaction as the insert, so concurrent
+    // posters (other processes included) can never share an id,
+    // and an imported ack-only id is never reused.
+    let allocated: Option<u64> = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<u64> {
+            let raw = meta_get(mut tx, "next_id")? ?? return .None
+            let next_id = try { std.text.parse_u64(raw)? } catch { _ => return .None }
+            if next_id == 0 || next_id > 9223372036854775807 {
+                return .None
+            }
+            // A parseable counter can still be stale. Refuse to allocate
+            // rather than repair it, including when only an ack reserves the id.
+            let maxima = tx.query(
+                "SELECT COALESCE((SELECT id FROM messages ORDER BY id DESC LIMIT 1), 0), COALESCE((SELECT id FROM acks ORDER BY id DESC LIMIT 1), 0)")?
+            let msg_max = cell_i64(maxima, 0, 0) ?? return .None
+            let ack_max = cell_i64(maxima, 0, 1) ?? return .None
+            let candidate = next_id.to_i64()
+            if candidate <= msg_max || candidate <= ack_max {
+                return .None
+            }
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(candidate),
+                bsqlite.OwnedVal.text(sender.clone()),
+                bsqlite.OwnedVal.text(recipient.clone()),
+                bsqlite.OwnedVal.text(subject.clone()),
+                bsqlite.OwnedVal.text(body.clone()),
+            ]
+            let _ = tx.exec_params(
+                "INSERT INTO messages (id, sender, recipient, subject, body, acked) VALUES (?, ?, ?, ?, ?, 0)", params.view_of())?
+            let np: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.text.show(next_id + 1))]
+            let _ = tx.exec_params(
+                "UPDATE meta SET value = ? WHERE key = 'next_id'", np.view_of())?
+            .Some(next_id)
+        })?
+    } catch { _ => .None }
+    bsqlite.Database.close(move db)
+    let next_id = allocated ?? return rpc_error(id_raw, -32603, "internal error: storage write failed")
     let msg = Stored { id: next_id, sender: sender, recipient: recipient.clone(), subject: subject, body: body, acked: false }
     let line = msg_json(msg)
-    if !append_line(line.clone()) {
-        return rpc_error(id_raw, -32603, "internal error: storage write failed")
-    }
     let frame = http.SseFrame { event: "message", id: std.text.show(next_id), data: line.clone() }
     let _ = http.SseHub.publish("mailbox", frame)
     let inbox_topic = "inbox:"
     inbox_topic.push(recipient)
     let _ = http.SseHub.publish(inbox_topic, frame)
     tool_result(id_raw, line, false)
+}
+
+fn row_stored(rs: bsqlite.RowSet, row: u64) -> Option<Stored> {
+    let id = cell_i64(rs, row, 0) ?? return .None
+    if id <= 0 {
+        return .None
+    }
+    let acked = cell_i64(rs, row, 5) ?? return .None
+    if acked != 0 && acked != 1 {
+        return .None
+    }
+    .Some(Stored {
+        id: id.to_u64(),
+        sender: cell_str(rs, row, 1) ?? return .None,
+        recipient: cell_str(rs, row, 2) ?? return .None,
+        subject: cell_str(rs, row, 3) ?? return .None,
+        body: cell_str(rs, row, 4) ?? return .None,
+        acked: acked == 1,
+    })
+}
+
+enum InboxPage {
+    Pending,
+    WrongImport,
+    Rows(i64, bsqlite.RowSet),
+}
+
+// after_count is a no-op for RPCs; tests can commit from a second
+// connection at the exact boundary between these two queries.
+fn read_page(mut db: bsqlite.Database, recipient: str, limit: u64, source: Option<str>,
+             after_count: () -> () from { after_count } fails E) -> InboxPage
+    needs { std.sys.Fs } fails { bsqlite.Error, E }
+{
+    db.transaction(|mut tx: bsqlite.Database| -> InboxPage {
+        if !(schema_ready(mut tx)?) {
+            fail bsqlite.Error.Corrupt
+        }
+        if source is .Some(path) {
+            let done = meta_get(mut tx, "imported_from")? ?? return .Pending
+            if done != path {
+                return .WrongImport
+            }
+        }
+        let filtered = recipient.len() > 0
+        let count_rs = if filtered {
+            tx.query_params("SELECT COUNT(*) FROM messages WHERE recipient = ?",
+                [bsqlite.OwnedVal.text(recipient.clone())])?
+        } else {
+            tx.query("SELECT COUNT(*) FROM messages")?
+        }
+        let total = cell_i64(count_rs, 0, 0) ?? -1
+        if total < 0 {
+            fail bsqlite.Error.Corrupt
+        }
+        after_count()?
+        // Latest `limit` by id via the recipient index, reversed
+        // to ascending order by the response renderer.
+        let rows = if filtered {
+            tx.query_params(
+                "SELECT id, sender, recipient, subject, body, acked FROM messages WHERE recipient = ? ORDER BY id DESC LIMIT ?",
+                [bsqlite.OwnedVal.text(recipient.clone()),
+                 bsqlite.OwnedVal.Int(limit.to_i64())])?
+        } else {
+            tx.query_params(
+                "SELECT id, sender, recipient, subject, body, acked FROM messages ORDER BY id DESC LIMIT ?",
+                [bsqlite.OwnedVal.Int(limit.to_i64())])?
+        }
+        .Rows(total, rows)
+    })?
+}
+
+fn read_snapshot(recipient: str, limit: u64, source: Option<str>) -> InboxPage
+    needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error }
+{
+    if !(data_exists() ?? false) { fail bsqlite.Error.Corrupt }
+    let db = bsqlite.Database.open(data_path())?
+    defer bsqlite.Database.close(move db)
+    read_page(mut db, recipient, limit, source, || { () })?
 }
 
 fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
@@ -329,24 +646,47 @@ fn tool_read(id_raw: str, args: std.json.Cursor, summaries_only: bool) -> str
         }
     }
     let limit = opt_limit(args) ?? return rpc_error(id_raw, -32602, "invalid params: limit must be a non-negative integer")
-    let (lines, acked_ids) = load_lines(recipient, 0) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    let total = lines.len()
-    let start = if total > limit { total - limit } else { 0 }
+    let source = import_path()
+    let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    if !existed && source is .None {
+        return tool_result(id_raw, "{\"messages\":[],\"count\":0}", false)
+    }
+    let page: InboxPage = if existed {
+        try { read_snapshot(recipient.clone(), limit, source.clone())? }
+            catch { _ => return rpc_error(id_raw, -32603, "internal error: storage read failed") }
+    } else { .Pending }
+    // The read snapshot has been closed before escalating. A matching
+    // marker (even if the env stays set) never opens a writer.
+    if page is .Pending {
+        let (code, opened) = open_writer(existed)
+        let wdb = match opened {
+            .Some(db) => db,
+            .None => return rpc_error(id_raw, -32603,
+                if code == 1 { "internal error: storage import failed" }
+                else { "internal error: storage read failed" }),
+        }
+        bsqlite.Database.close(move wdb)
+        page = try { read_snapshot(recipient, limit, source)? }
+            catch { _ => return rpc_error(id_raw, -32603, "internal error: storage read failed") }
+    }
+    let .Rows(total, rows) = page else {
+        return rpc_error(id_raw, -32603, "internal error: storage import failed")
+    }
     let out = "{\"messages\":["
-    let i = start
     let first = true
-    while i < total {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let m = row_stored(rows, i) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
         if first {
             first = false
         } else {
             out.push(",")
         }
-        let m = stored_of(lines[i].clone(), acked_ids)
         out.push(if summaries_only { summary_json(m) } else { msg_json(m) })
-        i += 1
     }
     out.push("],\"count\":")
-    out.push(std.text.show(total))
+    out.push(std.text.show(total.to_u64()))
     out.push("}")
     tool_result(id_raw, out, false)
 }
@@ -363,31 +703,63 @@ fn tool_ack(id_raw: str, args: std.json.Cursor) -> str
     if mid == 0 {
         return rpc_error(id_raw, -32602, "invalid params: id must be positive")
     }
-    let (lines, acked_ids) = load_lines("", mid) ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
-    let found: Option<Stored> = if lines.len() > 0 {
-        .Some(stored_of(lines[0].clone(), acked_ids))
-    } else {
-        .None
+    if mid > 9223372036854775807 {
+        // No stored message can carry this id; not-found, exactly
+        // like any other unknown id.
+        return tool_result(id_raw, "{\"error\":\"message not found\",\"id\":${std.text.show(mid)},\"acked\":false}", true)
     }
-    let msg = found ?? return tool_result(id_raw, "{\"error\":\"message not found\",\"id\":${std.text.show(mid)},\"acked\":false}", true)
-    if msg.acked {
+    let existed = data_exists() ?? return rpc_error(id_raw, -32603, "internal error: storage read failed")
+    if !existed && import_path() is .None {
+        return tool_result(id_raw, "{\"error\":\"message not found\",\"id\":${std.text.show(mid)},\"acked\":false}", true)
+    }
+    let (code, opened) = open_writer(existed)
+    let db = match opened {
+        .Some(db) => db,
+        .None => return rpc_error(id_raw, -32603,
+            if code == 1 { "internal error: storage import failed" }
+            else { "internal error: storage read failed" }),
+    }
+    // (state, recipient): 0 not found, 1 already acked, 2 acked now.
+    // The acks row and the denormalized flag commit together.
+    let outcome: Option<(u64, str)> = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<(u64, str)> {
+            let rs = tx.query_params(
+                "SELECT recipient, acked FROM messages WHERE id = ?",
+                [bsqlite.OwnedVal.Int(mid.to_i64())])?
+            if rs.len() == 0 {
+                return .Some((0, ""))
+            }
+            let to = cell_str(rs, 0, 0) ?? return .None
+            let acked = cell_i64(rs, 0, 1) ?? return .None
+            if acked == 1 {
+                return .Some((1, to))
+            }
+            if acked != 0 {
+                return .None
+            }
+            let _ = tx.exec_params("INSERT OR IGNORE INTO acks (id) VALUES (?)",
+                [bsqlite.OwnedVal.Int(mid.to_i64())])?
+            let _ = tx.exec_params("UPDATE messages SET acked = 1 WHERE id = ?",
+                [bsqlite.OwnedVal.Int(mid.to_i64())])?
+            .Some((2, to))
+        })?
+    } catch { _ => .None }
+    bsqlite.Database.close(move db)
+    let (state, to) = outcome ?? return rpc_error(id_raw, -32603, "internal error: storage write failed")
+    if state == 0 {
+        return tool_result(id_raw, "{\"error\":\"message not found\",\"id\":${std.text.show(mid)},\"acked\":false}", true)
+    }
+    if state == 1 {
         return tool_result(id_raw, "{\"id\":${std.text.show(mid)},\"acked\":true,\"already\":true}", false)
-    }
-    let rec = "{\"ack\":"
-    rec.push(std.text.show(mid))
-    rec.push("}")
-    if !append_line(rec) {
-        return rpc_error(id_raw, -32603, "internal error: storage write failed")
     }
     let data = "{\"id\":${std.text.show(mid)},\"acked\":true}"
     let frame = http.SseFrame { event: "ack", id: std.text.show(mid), data: data.clone() }
     let _ = http.SseHub.publish("mailbox", frame)
     let inbox_topic = "inbox:"
-    inbox_topic.push(msg.recipient)
+    inbox_topic.push(to)
     let _ = http.SseHub.publish(inbox_topic, frame)
     tool_result(id_raw, data, false)
 }
-
 fn tool_call(id_raw: str, cur: std.json.Cursor) -> str
     needs { std.sys.Fs, std.sys.Env, http.SseHub }
 {
