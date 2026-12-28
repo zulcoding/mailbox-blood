@@ -11,12 +11,19 @@ on:
 permissions:
   contents: read
 
+# Cancel stale PR runs; main/feat pushes are never cancelled.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
     runs-on: ubuntu-24.04
+    # Bound a hung build/test instead of burning the 360 min default.
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Download pinned Blood 0.0.24
@@ -73,6 +80,13 @@ jobs:
           for f in main.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py; do
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
+          # Actions stay SHA-pinned; secret scan stays quiet (-q, no -n print).
+          grep -Eq 'uses: actions/checkout@[0-9a-f]{40}' .github/workflows/ci.yml
+          grep -Eq 'uses: actions/setup-python@[0-9a-f]{40}' .github/workflows/ci.yml
+          grep -q 'grep -RIqE' .github/workflows/ci.yml
+          if grep -q 'grep -RIn[E]' .github/workflows/ci.yml; then
+            echo "secret scan must not print matches"; exit 1
+          fi
           grep -q "0.0.24" README.md
           grep -q "65b46083" README.md
           grep -qi "spike" AGENTS.md
@@ -84,8 +98,13 @@ jobs:
           done
       - name: Secret scan (no real credentials in repo)
         run: |
-          if grep -RInE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
+          # -q: never print a matched secret into the CI log.
+          # Fail closed: grep exit 0 = match, 1 = clean, >=2 = scan error.
+          if grep -RIqE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
               --exclude-dir=.git --exclude=blood.tar.gz --exclude=mailbox-blood .; then
-            echo "possible secret found"; exit 1
+            echo "possible secret found (match not printed)"; exit 1
+          else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then echo "secret scan error (grep exit $rc)"; exit "$rc"; fi
           fi
           echo "secret scan clean"
