@@ -208,8 +208,11 @@ def run_require(path, text, ignore_case=False, whole_line=False):
 #     shape it cannot attribute fails closed for the required
 #     invocations below.
 #   * A required scanner invocation counts only as an actual,
-#     unconditional shell command: a standalone line in a step's run
-#     script, exactly `python3 secret_scan.py ...`, in a step with
+#     unconditional shell command: the sole line in a dedicated
+#     step's run script, byte-identical to `python3
+#     secret_scan.py ...` (Dot R6: any shell control operator --
+#     trailing `&` backgrounding, `|&`, redirection, negation --
+#     or quoting/extra spacing fails closed), in a step with
 #     no `if:`, no `continue-on-error: true`, and a default/bash/sh
 #     shell; not inside a shell if/for/while/case body, not after an
 #     unconditional `exit`/`return`, not after `set +e` (which would
@@ -254,6 +257,24 @@ _REQUIRED = [
 ]
 _COND_OPEN = re.compile(r"^(if|for|while|until|case)\b")
 _COND_CLOSE = re.compile(r"^(fi|done|esac)\b")
+# Unsupported YAML key spellings (Dot R6 P2): the step/key parser
+# above only understands plain unquoted keys, so a quoted key
+# (`"if":`, `'continue-on-error':`, `"run":`, `"uses":`) would be
+# honoured by the YAML parser but invisible here -- a conditional
+# or continue-on-error required step, or an unpinned uses, could
+# hide behind quotes. Rather than grow a YAML parser, reject
+# every non-plain key spelling anywhere in the file, fail closed:
+# quoted keys, explicit `? key` entries, merge keys `<<:`, keys
+# with space before the colon, and flow mappings carrying a
+# known workflow key. This workflow uses plain keys only.
+_QUOTED_KEY = re.compile(r"""^\s*-?\s*(['"])[^'"]*\1\s*:""")
+_EXPLICIT_KEY = re.compile(r"^\s*-?\s*\?\s+\S")
+_MERGE_KEY = re.compile(r"^\s*-?\s*<<\s*:")
+_SPACED_KEY = re.compile(r"^\s*-?\s*[A-Za-z][A-Za-z0-9_-]*\s+:")
+_FLOW_KEY = re.compile(
+    r"[{,]\s*['\"]?(if|run|uses|env|shell|continue-on-error|"
+    r"working-directory|defaults|jobs|steps)['\"]?\s*:")
+_TAGGED_KEY = re.compile(r"^\s*-?\s*!\S+\s+\S+\s*:")
 
 
 def _parse_steps(text):
@@ -475,11 +496,18 @@ def _required_satisfied(steps):
         lineno, line = lines[0]
         if lineno in step.get("quoted_run", ()):
             continue
-        commands = _shell_commands(line)
-        if not commands or len(commands) != 1:
-            continue
+        # Exact foreground invocation (Dot R6 P2): the stripped
+        # line must be byte-identical to the required command.
+        # Token equality is fail-open for shell control operators
+        # that add no token of their own -- a trailing `&`
+        # backgrounds the scanner so its failure cannot fail the
+        # step, and `|&`, `;;`, redirection, negation, subshell
+        # or coproc spellings all change how (or whether) the
+        # exit status reaches the step. Any operator, quote,
+        # extra space, or trailing comment therefore fails
+        # closed: the invocation simply does not count.
         for req_idx, (argv, _rule) in enumerate(_REQUIRED):
-            if commands[0] == argv:
+            if line == " ".join(argv):
                 satisfied.add(req_idx)
     return satisfied
 
@@ -519,6 +547,13 @@ def check_workflow_text(text):
         uses = _USES.match(line)
         if uses and not _PINNED.match(uses.group(1)):
             violations.append((lineno, "uses: not pinned to a 40-hex SHA"))
+        if _QUOTED_KEY.match(line) or _EXPLICIT_KEY.match(line) \
+                or _MERGE_KEY.match(line) or _SPACED_KEY.match(line) \
+                or _FLOW_KEY.search(line) or _TAGGED_KEY.match(line):
+            violations.append(
+                (lineno, "unsupported YAML key spelling (quoted, "
+                         "explicit, merge, spaced, or flow); "
+                         "checker fails closed"))
 
     # Search-tool word anywhere in the workflow text: run scripts,
     # heredoc bodies, YAML-quoted scalars, with:/env: values. The
@@ -891,6 +926,104 @@ def run_self_test():
              "      " + g + " -R 'pat' . '\n      '"),
             ("job conditional",
              "jobs:\n  checks:\n    if: 'false'\n    " + good),
+            # Dot R6 P2-1: shell control operators on the required
+            # invocation. Each variant keeps the exact argv tokens
+            # but changes foreground/exit-status semantics; none
+            # may count as the required invocation. (Harmless
+            # failing-command semantics: a backgrounded or
+            # negated scanner exit 1 must not pass the step.)
+            ("scan backgrounded",
+             good.replace(scan_cmd, scan_cmd + " &")),
+            ("scan backgrounded exit",
+             good.replace(scan_cmd, scan_cmd + " & exit 0")),
+            ("scan pipe amp",
+             good.replace(scan_cmd, scan_cmd + " |& cat")),
+            ("scan pipe cat",
+             good.replace(scan_cmd, scan_cmd + " | cat")),
+            ("scan redirect",
+             good.replace(scan_cmd, scan_cmd + " > /dev/null")),
+            ("scan redirect stderr",
+             good.replace(scan_cmd, scan_cmd + " 2>/dev/null")),
+            ("scan negated", good.replace(scan_cmd, "! " + scan_cmd)),
+            ("scan subshell",
+             good.replace(scan_cmd, "( " + scan_cmd + " )")),
+            ("scan brace group",
+             good.replace(scan_cmd, "{ " + scan_cmd + "; }")),
+            ("scan coproc", good.replace(scan_cmd, "coproc " + scan_cmd)),
+            ("scan time", good.replace(scan_cmd, "time " + scan_cmd)),
+            ("scan or colon", good.replace(scan_cmd, scan_cmd + " || :")),
+            ("scan and true",
+             good.replace(scan_cmd, scan_cmd + " && true")),
+            ("scan semicolon true",
+             good.replace(scan_cmd, scan_cmd + "; true")),
+            ("scan double semicolon",
+             good.replace(scan_cmd, scan_cmd + " ;;")),
+            ("scan trailing comment",
+             good.replace(scan_cmd, scan_cmd + " # scan")),
+            ("scan quoted argv",
+             good.replace(scan_cmd,
+                          "python3 'secret_scan.py' .")),
+            ("scan extra spaces",
+             good.replace(scan_cmd, "python3  secret_scan.py .")),
+            ("self-test backgrounded", good.replace(
+                "python3 secret_scan.py --self-test",
+                "python3 secret_scan.py --self-test &")),
+            ("checker backgrounded", good.replace(
+                "python3 secret_scan.py --check-workflow"
+                " .github/workflows/ci.yml",
+                "python3 secret_scan.py --check-workflow"
+                " .github/workflows/ci.yml &")),
+            # Dot R6 P2-2: quoted / unsupported YAML key spellings
+            # at job and step level must fail closed, never hide a
+            # conditional, continue-on-error, env, shell, run, or
+            # unpinned uses from the plain-key parser.
+            ("quoted step if", good.replace(
+                "  - run: " + scan_cmd,
+                "  - \"if\": 'false'\n    run: " + scan_cmd)),
+            ("single-quoted step if", good.replace(
+                "  - run: " + scan_cmd,
+                "  - 'if': 'false'\n    run: " + scan_cmd)),
+            ("quoted continue-on-error", good.replace(
+                "  - run: " + scan_cmd,
+                "  - \"continue-on-error\": true\n    run: "
+                + scan_cmd)),
+            ("quoted run key", good.replace(
+                "  - run: " + scan_cmd,
+                "  - \"run\": " + scan_cmd)),
+            ("quoted uses unpinned", good.replace(
+                "actions/checkout@" + "a" * 40,
+                "actions/checkout@v4").replace(
+                "- uses:", "- \"uses\":")),
+            ("quoted env key",
+             good + "\n    \"env\":\n      BASH_ENV: x.sh"),
+            ("quoted shell key", good.replace(
+                "  - run: " + scan_cmd,
+                "  - \"shell\": python\n    run: " + scan_cmd)),
+            ("quoted job if",
+             "jobs:\n  checks:\n    \"if\": 'false'\n    " + good),
+            ("quoted jobs key",
+             "\"jobs\":\n  checks:\n    " + good),
+            ("spaced if key", good.replace(
+                "  - run: " + scan_cmd,
+                "  - if : 'false'\n    run: " + scan_cmd)),
+            ("explicit if key", good.replace(
+                "  - run: " + scan_cmd,
+                "  - ? if\n    : 'false'\n    run: " + scan_cmd)),
+            ("merge key step", good.replace(
+                "  - run: " + scan_cmd,
+                "  - <<: *anchor\n    run: " + scan_cmd)),
+            ("flow step if", good.replace(
+                "  - run: " + scan_cmd,
+                "  - {run: " + scan_cmd + ", if: 'false'}")),
+            ("flow uses unpinned",
+             good + "\n  - {uses: actions/checkout@v4}"),
+            ("flow quoted if", good.replace(
+                "  - run: " + scan_cmd,
+                "  - {\"run\": " + scan_cmd
+                + ", \"if\": 'false'}")),
+            ("tagged if key", good.replace(
+                "  - run: " + scan_cmd,
+                "  - !!str if: 'false'\n    run: " + scan_cmd)),
         ]
         for name, mutated in mutations:
             check("workflow mutation %s rejected" % name,
