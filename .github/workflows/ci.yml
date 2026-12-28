@@ -77,16 +77,14 @@ jobs:
         run: python3 bench_storage.py ./mailbox-blood 1000 10000
       - name: Required files + pins
         run: |
-          for f in main.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py; do
+          for f in main.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py secret_scan.py; do
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
-          # Actions stay SHA-pinned; secret scan stays quiet (-q, no -n print).
-          grep -Eq 'uses: actions/checkout@[0-9a-f]{40}' .github/workflows/ci.yml
-          grep -Eq 'uses: actions/setup-python@[0-9a-f]{40}' .github/workflows/ci.yml
-          grep -q 'grep -RIqE' .github/workflows/ci.yml
-          if grep -q 'grep -RIn[E]' .github/workflows/ci.yml; then
-            echo "secret scan must not print matches"; exit 1
-          fi
+          # Actions stay SHA-pinned and no grep-family invocation in this
+          # workflow may be recursive or non-quiet (any flag spelling):
+          # secret_scan.py checks this file, so the check cannot
+          # self-match the way grepping ci.yml for its own pattern did.
+          python3 secret_scan.py --check-workflow .github/workflows/ci.yml
           grep -q "0.0.24" README.md
           grep -q "65b46083" README.md
           grep -qi "spike" AGENTS.md
@@ -98,13 +96,9 @@ jobs:
           done
       - name: Secret scan (no real credentials in repo)
         run: |
-          # -q: never print a matched secret into the CI log.
-          # Fail closed: grep exit 0 = match, 1 = clean, >=2 = scan error.
-          if grep -RIqE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
-              --exclude-dir=.git --exclude=blood.tar.gz --exclude=mailbox-blood .; then
-            echo "possible secret found (match not printed)"; exit 1
-          else
-            rc=$?
-            if [ "$rc" -ne 1 ]; then echo "secret scan error (grep exit $rc)"; exit "$rc"; fi
-          fi
-          echo "secret scan clean"
+          # Self-test first (synthetic matching/clean/error fixtures,
+          # asserting no marker is ever printed), then scan the tree.
+          # Exit 0 = clean, 1 = match, 2 = scan error; errors and
+          # matches both fail, matched content is never printed.
+          python3 secret_scan.py --self-test
+          python3 secret_scan.py .
