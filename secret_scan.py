@@ -28,12 +28,20 @@ This scanner is structural instead:
     an actual unconditional shell command (echoed, quoted, joined
     with `|| true`, behind `false &&`, in a conditional step or
     shell body, after `exit`, or after `set +e` does not count);
-    and any grep-family command that is recursive (any flag
-    spelling: combined, separate, or long form) or not quiet by
-    its own tokens (a neighbour command's flags do not count).
-    Recursive search belongs here, not in shell, so no flag
-    spelling can reintroduce match printing. Checker messages
-    carry rule + line number only, never the offending content.
+    and any search-tool invocation at all. A flag-spelling
+    denylist is fail-open (Neon R3, 74/100: `-d recurse`,
+    abbreviated long options, `-eq` where q is the pattern,
+    YAML-quoted run scalars, unbalanced quotes, heredoc-fed
+    shells, and indirect executors such as eval / bash -c /
+    xargs / find -exec / variable commands all slipped past),
+    so search belongs here, not in shell: the workflow must not
+    contain a search-tool word anywhere, must not invoke code
+    indirectly (eval, source, shell -c, python -c, repo scripts,
+    variable commands), and any shell line the checker cannot
+    parse is a violation, never a skip. Text assertions use
+    `--require-text` / `--require-line`, which never print the
+    searched text or file content. Checker messages carry rule
+    + line number only, never the offending content.
 
 Scope matches the previous grep scan: `.git` is skipped, and the two
 build artifacts `blood.tar.gz` (checksummed download) and
@@ -45,6 +53,9 @@ Usage:
   python3 secret_scan.py [ROOT]            scan ROOT (default ".")
   python3 secret_scan.py --self-test       synthetic fixture tests
   python3 secret_scan.py --check-workflow .github/workflows/ci.yml
+  python3 secret_scan.py --require-text FILE TEXT   (never prints TEXT)
+  python3 secret_scan.py --require-text-i FILE TEXT (case-insensitive)
+  python3 secret_scan.py --require-line FILE TEXT   (exact whole line)
 """
 
 import os
@@ -160,6 +171,30 @@ def run_scan(root):
     return 0
 
 
+def run_require(path, text, ignore_case=False, whole_line=False):
+    """Exit 0 iff TEXT is present in FILE; never prints TEXT/content."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        print("require-text FAILED CLOSED: cannot read %s" % _redact(path),
+              file=sys.stderr)
+        return 2
+    hay = data.decode("utf-8", errors="replace")
+    needle = text
+    if ignore_case:
+        hay, needle = hay.lower(), needle.lower()
+    if whole_line:
+        found = needle in hay.splitlines()
+    else:
+        found = needle in hay
+    if found:
+        print("required text present in %s" % _redact(path))
+        return 0
+    print("required text MISSING in %s (text not printed)" % _redact(path))
+    return 1
+
+
 # --- workflow checker -------------------------------------------------------
 #
 # The checker is deliberately a tightly constrained allowlist parser,
@@ -182,17 +217,24 @@ def run_scan(root):
 #     with `&&`/`||`/`;`/`|`/`&` (so `... || true` cannot mask a
 #     failing scan and `false && ...` cannot skip it). Echoing,
 #     printing, or quoting the command does not count.
-#   * Grep-family checks split each run-script line into shell
-#     commands (respecting quotes; boundaries `;`, `&&`, `||`, `|`,
-#     `&`, `$(...)`, backticks, subshell parens) and judge each
-#     command by its own tokens only: flags of a neighbouring
-#     command never satisfy a grep, and tokens after `--` are
-#     operands, not flags.
+#   * Search tools are banned outright, not flag-checked (Neon R3:
+#     flag denylists are fail-open). The search-tool word may not
+#     appear anywhere in the workflow text (run scripts, heredoc
+#     bodies, YAML-quoted scalars, `with:` scripts, env values),
+#     and indirect execution that could smuggle one in -- eval,
+#     source, shell/python -c, repo .sh scripts, variable commands,
+#     awk/sed/perl match printing -- is rejected in run scripts.
+#     A shell line that cannot be parsed (unbalanced quotes) is a
+#     violation, never a skip.
 
 import shlex
 
-_GREP_WORDS = {"grep", "egrep", "fgrep", "rg", "ripgrep"}
-_FLAG_CLUSTER = re.compile(r"^-([A-Za-z]+)$")
+_GREP_WORDS = {"grep", "egrep", "fgrep", "rg", "ripgrep", "ugrep",
+               "ack", "ag", "pt", "sift"}
+_GREP_WORD_RE = re.compile(
+    r"\b(grep|egrep|fgrep|ripgrep|ugrep)\b")
+_INDIRECT_WORDS = {"eval", "source", ".", "awk", "gawk", "mawk",
+                   "sed", "perl"}
 _USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)\s*(?:#.*)?$")
 _PINNED = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 _STEP_ITEM = re.compile(
@@ -232,7 +274,7 @@ def _parse_steps(text):
             i += 1
             continue
         item_indent = len(item.group(1))
-        step = {"keys": {}, "run_lines": []}
+        step = {"keys": {}, "run_lines": [], "quoted_run": set()}
         # The item line itself carries the first key.
         pending = [(i, item_indent + 2, item.group(2), item.group(3))]
         i += 1
@@ -271,6 +313,18 @@ def _parse_steps(text):
                     script = [(idx + 1, joined)] if joined else []
                 step["run_lines"].extend(script)
             elif value:
+                # YAML-quoted scalar: the shell receives the unquoted
+                # text, so ban checks see that, not the quoted
+                # spelling. But a quoted scalar never satisfies a
+                # required invocation (tight allowlist: plain scalar
+                # or block line only, fail closed).
+                if len(value) >= 2 and value[0] == value[-1] == "'":
+                    step["quoted_run"].add(idx + 1)
+                    value = value[1:-1].replace("''", "'")
+                elif len(value) >= 2 and value[0] == value[-1] == '"':
+                    step["quoted_run"].add(idx + 1)
+                    value = value[1:-1].replace('\\"', '"') \
+                        .replace("\\\\", "\\")
                 step["run_lines"].append((idx + 1, value))
         steps.append(step)
     return steps
@@ -297,9 +351,12 @@ def _shell_commands(line):
     """Split one script line into shell commands (token lists).
 
     Boundaries outside quotes: ; && || | & $( ` ( ). A `#` comment
-    outside quotes ends the line. Unbalanced quotes yield no
-    commands (fail closed for required invocations; grep checks on
-    such a line are skipped only because it cannot run as written).
+    outside quotes ends the line. Unbalanced quotes or a shlex
+    error return None: the line cannot be proven safe, so callers
+    fail closed (required invocations do not count; the search
+    check records a violation) instead of skipping it -- a quote
+    opened on one line and closed on the next is valid shell and
+    must not hide a command from the checker.
     """
     parts, buf, quote = [], [], None
     i = 0
@@ -332,7 +389,7 @@ def _shell_commands(line):
         buf.append(ch)
         i += 1
     if quote:
-        return []
+        return None
     parts.append("".join(buf))
     commands = []
     for part in parts:
@@ -342,7 +399,7 @@ def _shell_commands(line):
         try:
             tokens = shlex.split(part)
         except ValueError:
-            return []
+            return None
         if tokens:
             commands.append(tokens)
     return commands
@@ -365,15 +422,20 @@ def _executable(tokens):
     return tokens[idx].rsplit("/", 1)[-1], tokens[idx + 1:]
 
 
-def _script_lines(step):
+def _script_lines(step, include_heredoc=False):
     """Joined run lines with heredoc bodies removed (they are data,
-    not commands, even when a body line spells a required command)."""
+    not commands, even when a body line spells a required command).
+    With include_heredoc, body lines are kept: a heredoc fed to a
+    shell is code, so the search-tool ban must see inside it."""
     out = []
     heredoc = None
     for lineno, raw in _join_continuations(step["run_lines"]):
         if heredoc is not None:
             if raw.strip() == heredoc:
                 heredoc = None
+                continue
+            if include_heredoc:
+                out.append((lineno, raw))
             continue
         out.append((lineno, raw))
         match = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?",
@@ -401,17 +463,18 @@ def _required_satisfied(steps):
         reachable = True
         errexit_off = False
         shadowed = False
-        for _lineno, raw in _script_lines(step):
+        for lineno, raw in _script_lines(step):
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            commands = _shell_commands(line)
+            commands = _shell_commands(line) or []
             first = commands[0][0] if commands and commands[0] else ""
             if _COND_CLOSE.match(first):
                 depth = max(0, depth - 1)
                 continue
             if depth == 0 and reachable and not errexit_off \
-                    and not shadowed and len(commands) == 1:
+                    and not shadowed and len(commands) == 1 \
+                    and lineno not in step.get("quoted_run", ()):
                 for req_idx, (argv, _rule) in enumerate(_REQUIRED):
                     if commands[0] == argv:
                         satisfied.add(req_idx)
@@ -458,54 +521,59 @@ def check_workflow_text(text):
         if uses and not _PINNED.match(uses.group(1)):
             violations.append((lineno, "uses: not pinned to a 40-hex SHA"))
 
+    # Search-tool word anywhere in the workflow text: run scripts,
+    # heredoc bodies, YAML-quoted scalars, with:/env: values. The
+    # workflow asserts text via --require-text instead.
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if _GREP_WORD_RE.search(line):
+            violations.append(
+                (lineno, "search-tool word in workflow; "
+                         "use secret_scan.py --require-text"))
+
     for step in steps:
-        for lineno, raw in _script_lines(step):
-            for tokens in _shell_commands(raw.strip()):
+        for lineno, raw in _script_lines(step, include_heredoc=True):
+            commands = _shell_commands(raw.strip())
+            if commands is None:
+                if raw.strip() and not raw.strip().startswith("#"):
+                    violations.append(
+                        (lineno, "unparseable shell line; "
+                                 "checker fails closed"))
+                continue
+            for tokens in commands:
                 word, args = _executable(tokens)
-                if word == "git" and args and args[0] == "grep":
+                if tokens and tokens[0].startswith("$"):
                     violations.append(
-                        (lineno, "git grep prints matches; "
-                                 "use secret_scan.py"))
-                    continue
-                if word not in _GREP_WORDS:
-                    continue
-                if word in ("rg", "ripgrep"):
+                        (lineno, "variable command invocation; "
+                                 "checker fails closed"))
+                if word in _GREP_WORDS:
                     violations.append(
-                        (lineno, "ripgrep prints matches; "
-                                 "use secret_scan.py"))
-                    continue
-                flags, long_flags = [], []
-                skip_next = False
-                for tok in args:
-                    if skip_next:
-                        skip_next = False
-                        continue
-                    if tok == "--":
-                        break
-                    cluster = _FLAG_CLUSTER.match(tok)
-                    if cluster:
-                        letters = cluster.group(1)
-                        flags.extend(letters)
-                        # -e/-f take an argument: the rest of the
-                        # cluster, or the next token.
-                        for pos, letter in enumerate(letters):
-                            if letter in "ef":
-                                if pos == len(letters) - 1:
-                                    skip_next = True
-                                break
-                    elif tok.startswith("--"):
-                        long_flags.append(tok[2:].split("=", 1)[0])
-                if "r" in flags or "R" in flags \
-                        or "recursive" in long_flags \
-                        or "directories" in long_flags:
+                        (lineno, "search-tool command in workflow; "
+                                 "use secret_scan.py --require-text"))
+                elif word in _INDIRECT_WORDS:
                     violations.append(
-                        (lineno, "recursive grep in workflow; "
-                                 "use secret_scan.py"))
-                if "q" not in flags and "quiet" not in long_flags \
-                        and "silent" not in long_flags:
+                        (lineno, "indirect/match-printing command "
+                                 "in workflow; checker fails closed"))
+                elif word in ("bash", "sh", "zsh", "dash") and args:
                     violations.append(
-                        (lineno, "grep without -q prints "
-                                 "matching lines"))
+                        (lineno, "shell invoked with arguments; "
+                                 "checker fails closed"))
+                elif word in ("python3", "python") and "-c" in args:
+                    violations.append(
+                        (lineno, "python -c in workflow; "
+                                 "checker fails closed"))
+                elif word and word.endswith(".sh"):
+                    violations.append(
+                        (lineno, "repo shell script invoked; "
+                                 "checker fails closed"))
+                # A search-tool word inside any token (eval string,
+                # bash -c string, assignment value, xargs/find arg)
+                # is already caught by the raw-text scan above; a
+                # bare rg/ack token is caught here.
+                elif any(tok.rsplit("/", 1)[-1] in _GREP_WORDS
+                         for tok in tokens):
+                    violations.append(
+                        (lineno, "search-tool token in workflow; "
+                                 "use secret_scan.py --require-text"))
     return violations
 
 
@@ -644,14 +712,33 @@ def run_self_test():
         rc, out = invoke([os.path.abspath(__file__)])
         check("own source clean", rc == 0)
 
+        # --require-text / --require-line: present, absent, case,
+        # whole-line, unreadable; searched text never printed.
+        req = os.path.join(tmp, "req.txt")
+        with open(req, "w") as fh:
+            fh.write("Alpha line\nRESULT ALL PASS (3 checks)\n")
+        rc, out = invoke(["--require-text", req, "Alpha"])
+        check("require-text present", rc == 0)
+        rc, out = invoke(["--require-text", req, markers[0]])
+        check("require-text absent", rc == 1 and markers[0] not in out)
+        rc, out = invoke(["--require-text-i", req, "alpha LINE"])
+        check("require-text-i present", rc == 0)
+        rc, out = invoke(["--require-line", req,
+                          "RESULT ALL PASS (3 checks)"])
+        check("require-line present", rc == 0)
+        rc, out = invoke(["--require-line", req, "RESULT ALL PASS"])
+        check("require-line partial absent", rc == 1)
+        rc, out = invoke(["--require-text",
+                          os.path.join(tmp, "nope"), "x"])
+        check("require-text missing file exits 2", rc == 2)
+
         # Workflow checker fixtures. Bad spellings are assembled from
         # fragments so this file contains no literal recursive-grep
         # invocation either.
         good = "\n".join([
             "steps:",
             "  - uses: actions/checkout@" + "a" * 40,
-            "  - run: grep -q needle file.txt",
-            "  - run: grep -Eq 'x{40}' file.txt",
+            "  - run: python3 secret_scan.py --require-text file.txt needle",
             "  - run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml",
             "  - run: python3 secret_scan.py --self-test",
             "  - run: python3 secret_scan.py .",
@@ -673,6 +760,29 @@ def run_self_test():
             "r" + "g 'pat' .",
             "git " + g + " 'pat'",
             g + " -" + "RIE '" + markers[0] + "' .",
+            # Neon R3 fail-open spellings: flag denylist bypasses.
+            g + " -q -d recurse 'pat' .",     # -d action, no r flag
+            g + " -q --rec 'pat' .",          # abbreviated long opt
+            g + " -q --dir=recurse 'pat' .",  # abbreviated --directories
+            g + " -eq file.txt",              # q is -e pattern, prints
+            g + " -fq file.txt",              # q is -f file, prints
+            "'" + g + " -R 'pat' .'",         # YAML single-quoted scalar
+            '"' + g + " -R 'pat' ." + '"',    # YAML double-quoted scalar
+            "eval \"" + g + " -R 'pat' .\"",
+            "bash -c '" + g + " -R pat .'",
+            "xargs " + g + " -R 'pat'",
+            "find . -exec " + g + " -R 'pat' {} +",
+            "command -p " + g + " -R 'pat' .",
+            "env -i " + g + " -R 'pat' .",
+            "timeout 5 " + g + " -R 'pat' .",
+            "git -C . " + g + " 'pat'",
+            "G=" + g + "; $G -R 'pat' .",
+            "$TOOL -R 'pat' .",               # variable command
+            "awk '/pat/' file.txt",           # match printing, no grep
+            "sed -n '/pat/p' file.txt",
+            "source helper.sh",
+            "./helper.sh",
+            "python3 -c 'print(open(\"f\").read())'",
         ]
         for i, bad in enumerate(bad_lines):
             violations = check_workflow_text(good + "\n  - run: " + bad)
@@ -751,6 +861,11 @@ def run_self_test():
                 "  - run: " + scan_cmd,
                 "  - continue-on-error: ${{ true }}\n    run: "
                 + scan_cmd)),
+            ("heredoc shell search", good + "\n  - run: |\n"
+             "      bash <<EOF\n      " + g + " -R 'pat' .\n"
+             "      EOF"),
+            ("unbalanced quote search", good + "\n  - run: |\n"
+             "      " + g + " -R 'pat' . '\n      '"),
             ("job conditional",
              "jobs:\n  checks:\n    if: 'false'\n    " + good),
         ]
@@ -776,10 +891,17 @@ def main(argv):
         return run_self_test()
     if len(argv) == 2 and argv[0] == "--check-workflow":
         return run_check_workflow(argv[1])
+    if len(argv) == 3 and argv[0] in ("--require-text",
+                                      "--require-text-i",
+                                      "--require-line"):
+        return run_require(argv[1], argv[2],
+                           ignore_case=argv[0] == "--require-text-i",
+                           whole_line=argv[0] == "--require-line")
     if len(argv) <= 1 and not (argv and argv[0].startswith("-")):
         return run_scan(argv[0] if argv else ".")
     print("usage: secret_scan.py [ROOT] | --self-test | "
-          "--check-workflow PATH", file=sys.stderr)
+          "--check-workflow PATH | --require-text[-i] FILE TEXT | "
+          "--require-line FILE TEXT", file=sys.stderr)
     return 2
 
 
