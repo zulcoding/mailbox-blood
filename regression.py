@@ -111,7 +111,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 165
+EXPECTED_CHECKS = 168
 
 
 def free_port():
@@ -2238,51 +2238,85 @@ os._exit(0)
 """, path, str(mid)], check=True)
 
 
+def check_broken_store(label, srv, mid, paths, expected):
+    def files_unchanged():
+        return tuple(db_bytes(p, missing_ok=True) for p in paths) == expected
+
+    # Check before the first RPC too: startup must not alter the fixture.
+    failed = [] if files_unchanged() else ["files changed before RPCs"]
+    for name, args in (
+            ("read_inbox", {"recipient": "bob"}), ("list", {}),
+            ("post_message", dict(sender="alice", recipient="bob",
+                                  subject="must-not-appear", body="b")),
+            ("ack_message", {"id": mid})):
+        reply = srv.tool(name, args)
+        if not storage_error(reply, "read") or not files_unchanged():
+            failed.append((name, reply))
+    check(label, not failed, repr(failed)[:300])
+
+
 path = with_data("")
-# Keep the optional import configured: none of the broken-store calls
-# may treat the zero-byte main as eligible for initialization/import.
-with Server(path, extra_env={"MAILBOX_BLOOD_IMPORT_JSONL": with_data(" \n")}) as srv:
+# Keep the optional import configured even across restart: these broken
+# stores are not eligible for initialization/import.
+import_env = {"MAILBOX_BLOOD_IMPORT_JSONL": with_data(" \n")}
+# Keep backups on the same filesystem and clean them up even if an RPC raises.
+with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as backups, Server(
+        path, extra_env=import_env) as srv:
     _, original = srv.post(subject="before-wal")
     leave_committed_wal(path, original["id"])
     wal, shm = path + "-wal", path + "-shm"
-    main_before = db_bytes(path)
-    assert len(db_bytes(wal)) > 32 and os.path.exists(shm)
-    os.replace(path, path + ".saved")
-    for label, omit in (("WAL+SHM", None), ("WAL only", shm), ("SHM only", wal)):
+    paths = (path, wal, shm)
+    main_before, wal_before, shm_before = map(db_bytes, paths)
+    assert len(wal_before) > 32
+    main_saved, wal_saved, shm_saved = (
+        os.path.join(backups, os.path.basename(p)) for p in paths)
+    os.replace(path, main_saved)
+    for label, omit, backup in (("WAL+SHM", None, None),
+                                ("WAL only", shm, shm_saved),
+                                ("SHM only", wal, wal_saved)):
         if omit:
-            os.replace(omit, omit + ".saved")
-        before = tuple(db_bytes(p, missing_ok=True) for p in (wal, shm))
-        replies = (srv.tool("read_inbox", {"recipient": "bob"}),
-                   srv.tool("list", {}), srv.post(subject="must-not-appear"),
-                   srv.tool("ack_message", {"id": original["id"]}))
-        check(f"bsqlite missing main with {label} fails closed without changing files",
-              all(storage_error(reply, "read") for reply in replies)
-              and not os.path.exists(path)
-              and tuple(db_bytes(p, missing_ok=True) for p in (wal, shm)) == before,
-              repr(replies)[:300])
+            os.replace(omit, backup)
+        check_broken_store(
+            f"bsqlite missing main with {label} fails closed without changing files",
+            srv, original["id"], paths,
+            (None, None if omit == wal else wal_before,
+             None if omit == shm else shm_before))
         if omit:
-            os.replace(omit + ".saved", omit)
+            os.replace(backup, omit)
+
+    srv.restart()  # Kill/start without deleting the orphaned database files.
+    check_broken_store(
+        "bsqlite restart with orphaned WAL+SHM fails closed without changing files",
+        srv, original["id"], paths, (None, wal_before, shm_before))
+
+    # Move both real sidecars out of the way before creating the empty ones.
+    os.replace(wal, wal_saved)
+    os.replace(shm, shm_saved)
+    for label, sidecar, expected in (("WAL", wal, (None, b"", None)),
+                                     ("SHM", shm, (None, None, b""))):
+        with open(sidecar, "xb"):
+            pass
+        check_broken_store(
+            f"bsqlite missing main with empty {label} only fails closed without changing files",
+            srv, original["id"], paths, expected)
+        # Isolate the next case even if a broken server created a file.
+        for p in paths:
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+    os.replace(wal_saved, wal)
+    os.replace(shm_saved, shm)
+
     # With no SHM, bsqlite can mistake a committed WAL for a stale
     # sidecar next to a zero-byte main and unlink it during open.
     os.unlink(shm)
     with open(path, "xb"):
         pass
-    paths = (path, wal, shm)
-    before = tuple(db_bytes(p, missing_ok=True) for p in paths)
-    assert before[0] == b"" and len(before[1]) > 32 and before[2] is None
-    failed = []
-    for name, args in (
-            ("read_inbox", {"recipient": "bob"}), ("list", {}),
-            ("post_message", dict(sender="alice", recipient="bob",
-                                  subject="must-not-appear", body="b")),
-            ("ack_message", {"id": original["id"]})):
-        reply = srv.tool(name, args)
-        if (not storage_error(reply, "read")
-                or tuple(db_bytes(p, missing_ok=True) for p in paths) != before):
-            failed.append(name)
-    check("bsqlite zero-byte main fails closed without changing committed WAL",
-          not failed, repr(failed))
-    os.replace(path + ".saved", path)
+    check_broken_store(
+        "bsqlite zero-byte main fails closed without changing committed WAL",
+        srv, original["id"], paths, (b"", wal_before, None))
+    os.replace(main_saved, path)
     _, restored = srv.tool("read_inbox", {"recipient": "bob"})
     check("bsqlite restoring only main recovers the committed WAL update",
           restored == {"messages": [dict(original, subject="wal-only")], "count": 1}
