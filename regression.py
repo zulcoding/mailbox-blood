@@ -111,7 +111,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 164
+EXPECTED_CHECKS = 165
 
 
 def free_port():
@@ -2239,7 +2239,9 @@ os._exit(0)
 
 
 path = with_data("")
-with Server(path) as srv:
+# Keep the optional import configured: none of the broken-store calls
+# may treat the zero-byte main as eligible for initialization/import.
+with Server(path, extra_env={"MAILBOX_BLOOD_IMPORT_JSONL": with_data(" \n")}) as srv:
     _, original = srv.post(subject="before-wal")
     leave_committed_wal(path, original["id"])
     wal, shm = path + "-wal", path + "-shm"
@@ -2260,6 +2262,26 @@ with Server(path) as srv:
               repr(replies)[:300])
         if omit:
             os.replace(omit + ".saved", omit)
+    # With no SHM, bsqlite can mistake a committed WAL for a stale
+    # sidecar next to a zero-byte main and unlink it during open.
+    os.unlink(shm)
+    with open(path, "xb"):
+        pass
+    paths = (path, wal, shm)
+    before = tuple(db_bytes(p, missing_ok=True) for p in paths)
+    assert before[0] == b"" and len(before[1]) > 32 and before[2] is None
+    failed = []
+    for name, args in (
+            ("read_inbox", {"recipient": "bob"}), ("list", {}),
+            ("post_message", dict(sender="alice", recipient="bob",
+                                  subject="must-not-appear", body="b")),
+            ("ack_message", {"id": original["id"]})):
+        reply = srv.tool(name, args)
+        if (not storage_error(reply, "read")
+                or tuple(db_bytes(p, missing_ok=True) for p in paths) != before):
+            failed.append(name)
+    check("bsqlite zero-byte main fails closed without changing committed WAL",
+          not failed, repr(failed))
     os.replace(path + ".saved", path)
     _, restored = srv.tool("read_inbox", {"recipient": "bob"})
     check("bsqlite restoring only main recovers the committed WAL update",

@@ -341,12 +341,14 @@ fn apply_import(mut db: bsqlite.Database, path: str, parsed: Option<LegacyImport
 fn open_writer(existed: bool) -> (u64, Option<bsqlite.Database>)
     needs { std.sys.Fs, std.sys.Env }
 {
+    let present = data_exists() ?? return (2, .None)
+    if existed && !present { return (2, .None) }
     let db = try { bsqlite.Database.open_rw(data_path())? }
         catch { _ => return (2, .None) }
-    // open_rw is lazy. Recheck before initialization so a newly
+    // open_rw creates lazily. Recheck before initialization so a newly
     // appeared main file or orphaned sidecar isn't treated as fresh.
     let ready = try {
-        let initialize = !existed && !(data_exists() ?? fail bsqlite.Error.Corrupt)
+        let initialize = !present && !(data_exists() ?? fail bsqlite.Error.Corrupt)
         prepare_writer(mut db, initialize)?
     } catch { _ => false }
     if !ready {
@@ -361,15 +363,29 @@ fn open_writer(existed: bool) -> (u64, Option<bsqlite.Database>)
     (0, .Some(db))
 }
 
-// Some(false) means fresh; None means an orphaned sidecar or probe failure.
+fn populated_main(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => {
+            if e.kind is .NotFound { return false }
+            fail e
+        }
+    }
+    // bsqlite can discard a nonempty WAL beside an empty main on open,
+    // even on the reader path. Only a missing main can be fresh.
+    if !(st.kind is .File) || st.len == 0 { fail std.sys.io(.Invalid, path) }
+    true
+}
+
+// Some(false) means fresh; None means an unusable main, an orphaned
+// sidecar, or a probe failure.
 fn data_exists() -> Option<bool> needs { std.sys.Fs, std.sys.Env } {
     let path = data_path()
     try {
-        if std.sys.Fs.exists(path)? { return .Some(true) }
+        if populated_main(path)? { return .Some(true) }
         // An orphaned WAL may hold committed data. Even an orphaned
         // SHM alone isn't a fresh DB. Recheck main for a concurrent creator.
         if std.sys.Fs.exists("${path}-wal")? || std.sys.Fs.exists("${path}-shm")? {
-            return if std.sys.Fs.exists(path)? { .Some(true) } else { .None }
+            return if populated_main(path)? { .Some(true) } else { .None }
         }
         .Some(false)
     } catch { _ => .None }
@@ -609,6 +625,7 @@ fn read_page(mut db: bsqlite.Database, recipient: str, limit: u64, source: Optio
 fn read_snapshot(recipient: str, limit: u64, source: Option<str>) -> InboxPage
     needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error }
 {
+    if !(data_exists() ?? false) { fail bsqlite.Error.Corrupt }
     let db = bsqlite.Database.open(data_path())?
     defer bsqlite.Database.close(move db)
     read_page(mut db, recipient, limit, source, || { () })?
