@@ -278,36 +278,69 @@ _TAGGED_KEY = re.compile(r"^\s*-?\s*!\S+\s+\S+\s*:")
 
 
 def _parse_steps(text):
-    """Return [{keys, run_lines}] for each step item in the workflow.
+    """Return [{job, keys, run_lines}] for canonical workflow steps.
 
-    run_lines is a list of (line_number, script_line) with backslash
-    continuations joined. Only the constrained subset this repo's
-    workflow uses is understood; anything else simply yields no
-    attributable run lines, which fails the required-invocation
-    checks closed.
+    Dot R7 P2: step-looking text anywhere in the file is not a
+    step. Only the rigid canonical structure this repo's workflow
+    uses is attributed: `jobs:` at column 0, job names indented
+    2, job keys (incl. `steps:`) indented 4, step items indented
+    6 (`- key:`), step keys indented 8. Anything else -- a
+    multiline metadata scalar containing step-looking text, or
+    valid YAML with different spacing -- yields no attributable
+    step here and is rejected as a deviation in
+    check_workflow_text, never silently counted or skipped.
+    run_lines is [(line_number, script_line)].
     """
     lines = text.splitlines()
     steps = []
+    job = None
+    in_jobs = False
+    in_steps = False
     i = 0
     while i < len(lines):
-        item = _STEP_ITEM.match(lines[i])
+        line = lines[i]
+        if line == "jobs:":
+            in_jobs, job, in_steps = True, None, False
+            i += 1
+            continue
+        if line.strip() and not line[0].isspace():
+            in_jobs, job, in_steps = False, None, False
+        job_match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if in_jobs and job_match:
+            job, in_steps = job_match.group(1), False
+            i += 1
+            continue
+        if line == "    steps:" and job is not None:
+            in_steps = True
+            i += 1
+            continue
+        if line.strip() and len(line) - len(line.lstrip()) <= 4 \
+                and not line.startswith("      "):
+            if len(line) - len(line.lstrip()) < 4:
+                job = None
+            in_steps = False
+        item = re.match(
+            r"^      - (name|uses|run|id|if|env|with|shell|"
+            r"continue-on-error):\s*(.*?)\s*$", line) if in_steps \
+            else None
         if not item:
             i += 1
             continue
-        item_indent = len(item.group(1))
-        step = {"keys": {}, "run_lines": [], "quoted_run": set()}
-        # The item line itself carries the first key.
-        pending = [(i, item_indent + 2, item.group(2), item.group(3))]
+        step = {"job": job, "line": i + 1, "keys": {},
+                "run_lines": [],
+                "quoted_run": set()}
+        pending = [(i, 8, item.group(1), item.group(2))]
         i += 1
         while i < len(lines):
-            line = lines[i]
-            if line.strip() and len(line) - len(line.lstrip()) \
-                    <= item_indent:
+            nxt = lines[i]
+            if nxt.strip() and \
+                    len(nxt) - len(nxt.lstrip()) <= 6:
                 break
-            key = _STEP_KEY.match(line)
-            if key and len(key.group(1)) == item_indent + 2:
-                pending.append((i, item_indent + 2,
-                                key.group(2), key.group(3)))
+            key = re.match(
+                r"^        (name|uses|run|id|if|env|with|shell|"
+                r"continue-on-error):\s*(.*?)\s*$", nxt)
+            if key:
+                pending.append((i, 8, key.group(1), key.group(2)))
             i += 1
         for idx, key_indent, name, value in pending:
             if name != "run":
@@ -319,7 +352,8 @@ def _parse_steps(text):
                 while j < len(lines):
                     raw = lines[j]
                     if raw.strip() and \
-                            len(raw) - len(raw.lstrip()) <= key_indent:
+                            len(raw) - len(raw.lstrip()) \
+                            <= key_indent:
                         break
                     block.append((j + 1, raw))
                     j += 1
@@ -334,11 +368,6 @@ def _parse_steps(text):
                     script = [(idx + 1, joined)] if joined else []
                 step["run_lines"].extend(script)
             elif value:
-                # YAML-quoted scalar: the shell receives the unquoted
-                # text, so ban checks see that, not the quoted
-                # spelling. But a quoted scalar never satisfies a
-                # required invocation (tight allowlist: plain scalar
-                # or block line only, fail closed).
                 if len(value) >= 2 and value[0] == value[-1] == "'":
                     step["quoted_run"].add(idx + 1)
                     value = value[1:-1].replace("''", "'")
@@ -482,20 +511,28 @@ def _required_satisfied(steps):
     """
     satisfied = set()
     for step in steps:
+        idx = _step_required_idx(step)
+        if idx is not None:
+            satisfied.add(idx)
+    return satisfied
+
+
+def _step_required_idx(step):
+    if True:
         keys = step["keys"]
         if "if" in keys or "env" in keys:
-            continue
+            return None
         if keys.get("continue-on-error", "false").lower() != "false":
-            continue
+            return None
         if keys.get("shell", "") not in ("", "bash", "sh"):
-            continue
+            return None
         lines = [(n, r.strip()) for n, r in _script_lines(step)
                  if r.strip() and not r.strip().startswith("#")]
         if len(lines) != 1:
-            continue
+            return None
         lineno, line = lines[0]
         if lineno in step.get("quoted_run", ()):
-            continue
+            return None
         # Exact foreground invocation (Dot R6 P2): the stripped
         # line must be byte-identical to the required command.
         # Token equality is fail-open for shell control operators
@@ -508,8 +545,8 @@ def _required_satisfied(steps):
         # closed: the invocation simply does not count.
         for req_idx, (argv, _rule) in enumerate(_REQUIRED):
             if line == " ".join(argv):
-                satisfied.add(req_idx)
-    return satisfied
+                return req_idx
+    return None
 
 
 def check_workflow_text(text):
@@ -520,6 +557,64 @@ def check_workflow_text(text):
     for req_idx, (_argv, rule) in enumerate(_REQUIRED):
         if req_idx not in satisfied:
             violations.append((0, rule))
+
+    # Canonical-structure deviations (Dot R7 P2-1): step-looking
+    # text that is not a canonical jobs.<job>.steps item (e.g.
+    # inside a multiline metadata scalar), step keys at a
+    # non-canonical indent, non-run block scalars, and
+    # jobs:/steps: at a non-canonical indent are rejected, never
+    # counted as steps and never silently ignored.
+    canonical_items = {step["line"] for step in steps}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if re.match(r"^\s*- (name|uses|run|id|if|env|with|shell|"
+                    r"continue-on-error):", line) \
+                and lineno not in canonical_items:
+            violations.append(
+                (lineno, "step-looking line outside canonical "
+                         "jobs.steps structure; checker fails "
+                         "closed"))
+        key = re.match(r"^(\s*)(run|uses|with|id):", line)
+        if key and len(key.group(1)) != 8:
+            violations.append(
+                (lineno, "step key at non-canonical indent; "
+                         "checker fails closed"))
+        block = re.match(r"^\s*-?\s*([A-Za-z][A-Za-z0-9_-]*):"
+                         r"\s*[|>][+-]?\s*$", line)
+        if block and block.group(1) != "run":
+            violations.append(
+                (lineno, "non-run block scalar; checker fails "
+                         "closed"))
+        if re.match(r"^\s*jobs:", line) and line != "jobs:":
+            violations.append(
+                (lineno, "jobs: at non-canonical indent; "
+                         "checker fails closed"))
+        if re.match(r"^\s*steps:", line) and line != "    steps:":
+            violations.append(
+                (lineno, "steps: at non-canonical indent; "
+                         "checker fails closed"))
+        # Cross-step runner state (Dot R7 P2-2): runner
+        # environment files propagate env/PATH to later steps in
+        # the same job with no YAML env: property. Ban the
+        # uppercase GITHUB_ namespace and BASH_ENV outright.
+        if "GITHUB_" in line or "BASH_ENV" in line:
+            violations.append(
+                (lineno, "runner environment-file state mutation; "
+                         "checker fails closed"))
+
+    # Isolation (Dot R7 P2-2): a job containing a required
+    # invocation may contain no other run steps at all, so no
+    # preceding step in that job can mutate the workspace, PATH,
+    # or environment the exact required command runs with. The
+    # required steps live in their own job (fresh runner).
+    required_jobs = {step["job"] for step in steps
+                     if _step_required_idx(step) is not None}
+    for step in steps:
+        if step["job"] in required_jobs and step["run_lines"] \
+                and _step_required_idx(step) is None:
+            violations.append(
+                (step["line"], "non-required run step in "
+                               "required-scan job; checker "
+                               "fails closed"))
 
     in_jobs = False
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -774,12 +869,19 @@ def run_self_test():
         # fragments so this file contains no literal recursive-grep
         # invocation either.
         good = "\n".join([
-            "steps:",
-            "  - uses: actions/checkout@" + "a" * 40,
-            "  - run: python3 secret_scan.py --require-text file.txt needle",
-            "  - run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml",
-            "  - run: python3 secret_scan.py --self-test",
-            "  - run: python3 secret_scan.py .",
+            "jobs:",
+            "  checks:",
+            "    runs-on: ubuntu-24.04",
+            "    steps:",
+            "      - uses: actions/checkout@" + "a" * 40,
+            "      - run: python3 secret_scan.py --require-text file.txt needle",
+            "  secret-scan:",
+            "    runs-on: ubuntu-24.04",
+            "    steps:",
+            "      - uses: actions/checkout@" + "a" * 40,
+            "      - run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml",
+            "      - run: python3 secret_scan.py --self-test",
+            "      - run: python3 secret_scan.py .",
         ])
         check("workflow good accepted", check_workflow_text(good) == [])
 
@@ -1024,14 +1126,63 @@ def run_self_test():
             ("tagged if key", good.replace(
                 "  - run: " + scan_cmd,
                 "  - !!str if: 'false'\n    run: " + scan_cmd)),
+            # Dot R7 P2-1: step-looking text outside the real
+            # jobs.<job>.steps sequence must not satisfy a
+            # missing required step; non-canonical spacing is a
+            # deviation, not an invisible step.
+            ("metadata scalar fake step", good.replace(
+                "      - run: " + scan_cmd,
+                "      - name: |\n          - run: " + scan_cmd)),
+            ("top-level fake step",
+             good.replace("      - run: " + scan_cmd,
+                          "      - run: echo done")
+             + "\n- run: " + scan_cmd),
+            ("step item extra indent", good.replace(
+                "      - run: " + scan_cmd,
+                "       - run: " + scan_cmd)),
+            ("step item double space", good.replace(
+                "      - run: " + scan_cmd,
+                "      -  run: " + scan_cmd)),
+            ("steps wrong indent", good.replace(
+                "    steps:\n      - uses: actions/checkout@"
+                + "a" * 40
+                + "\n      - run: python3 secret_scan.py"
+                  " --check-workflow",
+                "   steps:\n      - uses: actions/checkout@"
+                + "a" * 40
+                + "\n      - run: python3 secret_scan.py"
+                  " --check-workflow")),
+            # Dot R7 P2-2: cross-step runner environment state
+            # and non-required run steps in the required job.
+            ("github env file", good.replace(
+                "      - run: python3 secret_scan.py"
+                " --require-text file.txt needle",
+                "      - run: echo x >> $GITHUB_ENV")),
+            ("github path file", good.replace(
+                "      - run: python3 secret_scan.py"
+                " --require-text file.txt needle",
+                "      - run: echo /tmp/x >> $GITHUB_PATH")),
+            ("bash env assignment", good.replace(
+                "      - run: python3 secret_scan.py"
+                " --require-text file.txt needle",
+                "      - run: BASH_ENV=/tmp/x.sh true")),
+            ("preceding run in required job", good.replace(
+                "      - run: python3 secret_scan.py"
+                " --check-workflow",
+                "      - run: echo mutate\n"
+                "      - run: python3 secret_scan.py"
+                " --check-workflow")),
+            ("trailing run in required job",
+             good + "\n      - run: echo mutate"),
         ]
         for name, mutated in mutations:
             check("workflow mutation %s rejected" % name,
                   bool(check_workflow_text(mutated)))
         # A block-scalar step with the exact commands still passes.
         block = good.replace(
-            "  - run: " + scan_cmd,
-            "  - name: scan\n    run: |\n      " + scan_cmd)
+            "      - run: " + scan_cmd,
+            "      - name: scan\n        run: |\n          "
+            + scan_cmd)
         check("workflow block scan accepted",
               check_workflow_text(block) == [])
 
