@@ -56,11 +56,11 @@ jobs:
           sleep 1
           python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
           kill "$(cat /tmp/mb.pid)"
-      - name: Regression 165 checks (bsqlite WAL/import/corrupt/concurrent, ack spacing, SSE decode, -32603, compat, PR2 headers)
+      - name: Regression 168 checks (bsqlite WAL/import/corrupt/concurrent, ack spacing, SSE decode, -32603, compat, PR2 headers)
         run: |
           set -o pipefail
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          grep -q "^RESULT ALL PASS (165 checks)$" /tmp/regression.out
+          grep -q "^RESULT ALL PASS (168 checks)$" /tmp/regression.out
       - name: MCP compat probe 352 checks (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail
