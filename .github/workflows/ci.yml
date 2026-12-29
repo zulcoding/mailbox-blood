@@ -11,12 +11,19 @@ on:
 permissions:
   contents: read
 
+# Cancel stale PR runs; main/feat pushes are never cancelled.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
     runs-on: ubuntu-24.04
+    # Bound a hung build/test instead of burning the 360 min default.
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Download pinned Blood 0.0.24
@@ -60,32 +67,50 @@ jobs:
         run: |
           set -o pipefail
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          grep -q "^RESULT ALL PASS (168 checks)$" /tmp/regression.out
+          python3 secret_scan.py --require-line /tmp/regression.out "RESULT ALL PASS (168 checks)"
       - name: MCP compat probe 352 checks (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail
           python3 compat_probe.py ./mailbox-blood | tee /tmp/compat.out
-          grep -q "^RESULT ALL PASS (352 checks)$" /tmp/compat.out
+          python3 secret_scan.py --require-line /tmp/compat.out "RESULT ALL PASS (352 checks)"
       - name: Storage bench 1k/10k c1+c10 (numbers in log, method in BENCH.md)
         run: python3 bench_storage.py ./mailbox-blood 1000 10000
       - name: Required files + pins
         run: |
-          for f in main.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py; do
+          for f in main.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py secret_scan.py; do
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
-          grep -q "0.0.24" README.md
-          grep -q "65b46083" README.md
-          grep -qi "spike" AGENTS.md
-          grep -qi "simulator" COMPAT.md
-          grep -qi "not Dot" compat_probe.py
+          # Actions stay SHA-pinned and no search-tool invocation may
+          # appear in this workflow at all: secret_scan.py checks this
+          # file, so the check cannot self-match the way searching
+          # ci.yml for its own pattern did. Text assertions below use
+          # secret_scan.py --require-text, which never prints matches.
+          python3 secret_scan.py --require-text README.md "0.0.24"
+          python3 secret_scan.py --require-text README.md "65b46083"
+          python3 secret_scan.py --require-text-i AGENTS.md "spike"
+          python3 secret_scan.py --require-text-i COMPAT.md "simulator"
+          python3 secret_scan.py --require-text-i compat_probe.py "not Dot"
           for code in 32700 32600 32601 32602 32603; do
-            grep -q "$code" README.md || { echo "error code $code undocumented"; exit 1; }
-            grep -q "$code" main.blood || { echo "error code $code not in main.blood"; exit 1; }
+            python3 secret_scan.py --require-text README.md "$code" || { echo "error code $code undocumented"; exit 1; }
+            python3 secret_scan.py --require-text main.blood "$code" || { echo "error code $code not in main.blood"; exit 1; }
           done
-      - name: Secret scan (no real credentials in repo)
-        run: |
-          if grep -RInE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
-              --exclude-dir=.git --exclude=blood.tar.gz --exclude=mailbox-blood .; then
-            echo "possible secret found"; exit 1
-          fi
-          echo "secret scan clean"
+
+  # Isolated job (fresh runner): no preceding run step can mutate
+  # workspace/PATH/environment for the required invocations, and
+  # the checker rejects any non-required run step in this job.
+  secret-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      # Dedicated single-command steps: no shell state change in
+      # the same step can mask a failing scanner/checker/self-test
+      # (Dot R4 P2; errexit-off spellings are not tracked, they are
+      # structurally impossible here). Exit 0 = clean, 1 = match,
+      # 2 = scan error; matched content is never printed.
+      - run: python3 secret_scan.py --check-workflow .github/workflows/ci.yml
+      - run: python3 secret_scan.py --self-test
+      - run: python3 secret_scan.py .
