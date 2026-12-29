@@ -924,50 +924,80 @@ def run_self_test():
         ])
         check("workflow good accepted", check_workflow_text(good) == [])
 
+        # Astra P2 (89 HOLD @5cb8e72): negative fixtures must sit
+        # inside the valid checks.steps sequence, not appended at
+        # two-space indent outside it, where canonical-structure
+        # rules reject them regardless of the command. Inserting
+        # into checks (not the isolated required-scan job) means
+        # rejection can only come from command validation.
+        checks_anchor = ("      - run: python3 secret_scan.py "
+                         "--require-text file.txt needle")
+        assert checks_anchor in good
+
+        def in_checks(command):
+            return good.replace(
+                checks_anchor,
+                checks_anchor + "\n      - run: " + command)
+
+        # Positive controls: the same placement with harmless
+        # commands is accepted, proving the fixture layout itself
+        # is valid and not rejected for structural reasons.
+        check("workflow checks echo accepted",
+              check_workflow_text(in_checks("echo hello")) == [])
+        check("workflow checks true accepted",
+              check_workflow_text(in_checks("true")) == [])
+
         g = "grep"
+        # (command, expected violation category): asserting only
+        # "some violation" let these pass for the wrong reason
+        # (Astra P2); each must be rejected by its own category
+        # with no canonical-structure violation present.
         bad_lines = [
-            g + " -" + "RInE 'pat' .",        # old printing form
-            g + " -" + "RIE 'pat' .",         # Dot/Neon variant
-            g + " -" + "RE 'pat' .",
-            g + " -" + "r 'pat' .",
-            g + " -" + "R -I -E 'pat' .",     # separate flags
-            g + " --recursive 'pat' .",       # long form
-            g + " -" + "RIqE 'pat' .",        # recursive even if quiet
-            g + " 'pat' file.txt",            # non-quiet prints lines
-            g + " -" + "n 'pat' file.txt",
-            "e" + g + " -" + "R 'pat' .",
-            "r" + "g 'pat' .",
-            "git " + g + " 'pat'",
-            g + " -" + "RIE '" + markers[0] + "' .",
-            # Neon R3 fail-open spellings: flag denylist bypasses.
-            g + " -q -d recurse 'pat' .",     # -d action, no r flag
-            g + " -q --rec 'pat' .",          # abbreviated long opt
-            g + " -q --dir=recurse 'pat' .",  # abbreviated --directories
-            g + " -eq file.txt",              # q is -e pattern, prints
-            g + " -fq file.txt",              # q is -f file, prints
-            "'" + g + " -R 'pat' .'",         # YAML single-quoted scalar
-            '"' + g + " -R 'pat' ." + '"',    # YAML double-quoted scalar
-            "eval \"" + g + " -R 'pat' .\"",
-            "bash -c '" + g + " -R pat .'",
-            "xargs " + g + " -R 'pat'",
-            "find . -exec " + g + " -R 'pat' {} +",
-            "command -p " + g + " -R 'pat' .",
-            "env -i " + g + " -R 'pat' .",
-            "timeout 5 " + g + " -R 'pat' .",
-            "git -C . " + g + " 'pat'",
-            "G=" + g + "; $G -R 'pat' .",
-            "$TOOL -R 'pat' .",               # variable command
-            "awk '/pat/' file.txt",           # match printing, no grep
-            "sed -n '/pat/p' file.txt",
-            "source helper.sh",
-            "./helper.sh",
-            "python3 -c 'print(open(\"f\").read())'",
+            (g + " -" + "RInE 'pat' .", "search-tool word in workflow"),
+            (g + " -" + "RIE 'pat' .", "search-tool word in workflow"),
+            (g + " -" + "RE 'pat' .", "search-tool word in workflow"),
+            (g + " -" + "r 'pat' .", "search-tool word in workflow"),
+            (g + " -" + "R -I -E 'pat' .", "search-tool word in workflow"),
+            (g + " --recursive 'pat' .", "search-tool word in workflow"),
+            (g + " -" + "RIqE 'pat' .", "search-tool word in workflow"),
+            (g + " 'pat' file.txt", "search-tool word in workflow"),
+            (g + " -" + "n 'pat' file.txt", "search-tool word in workflow"),
+            ("e" + g + " -" + "R 'pat' .", "search-tool word in workflow"),
+            ("r" + "g 'pat' .", "search-tool command in workflow"),
+            ("git " + g + " 'pat'", "search-tool word in workflow"),
+            (g + " -" + "RIE '" + markers[0] + "' .", "search-tool word in workflow"),
+            (g + " -q -d recurse 'pat' .", "search-tool word in workflow"),
+            (g + " -q --rec 'pat' .", "search-tool word in workflow"),
+            (g + " -q --dir=recurse 'pat' .", "search-tool word in workflow"),
+            (g + " -eq file.txt", "search-tool word in workflow"),
+            (g + " -fq file.txt", "search-tool word in workflow"),
+            ("'" + g + " -R 'pat' .'", "search-tool word in workflow"),
+            ('"' + g + " -R 'pat' ." + '"', "search-tool word in workflow"),
+            ("eval \"" + g + " -R 'pat' .\"", "search-tool word in workflow"),
+            ("bash -c '" + g + " -R pat .'", "search-tool word in workflow"),
+            ("xargs " + g + " -R 'pat'", "search-tool word in workflow"),
+            ("find . -exec " + g + " -R 'pat' {} +", "search-tool word in workflow"),
+            ("command -p " + g + " -R 'pat' .", "search-tool word in workflow"),
+            ("env -i " + g + " -R 'pat' .", "search-tool word in workflow"),
+            ("timeout 5 " + g + " -R 'pat' .", "search-tool word in workflow"),
+            ("git -C . " + g + " 'pat'", "search-tool word in workflow"),
+            ("G=" + g + "; $G -R 'pat' .", "search-tool word in workflow"),
+            ("$TOOL -R 'pat' .", "variable command invocation"),
+            ("awk '/pat/' file.txt", "indirect/match-printing command"),
+            ("sed -n '/pat/p' file.txt", "indirect/match-printing command"),
+            ("source helper.sh", "indirect/match-printing command"),
+            ("./helper.sh", "repo shell script invoked"),
+            ("python3 -c 'print(open(\"f\").read())'", "python -c in workflow"),
         ]
-        for i, bad in enumerate(bad_lines):
-            violations = check_workflow_text(good + "\n  - run: " + bad)
-            check("workflow bad%d rejected" % i, bool(violations))
+        for i, (bad, category) in enumerate(bad_lines):
+            violations = check_workflow_text(in_checks(bad))
+            rules = [rule for _, rule in violations]
+            check("workflow bad%d rejected" % i,
+                  any(category in rule for rule in rules))
+            check("workflow bad%d right reason" % i,
+                  not any("canonical" in rule for rule in rules))
             check("workflow bad%d no marker" % i,
-                  all(markers[0] not in rule for _, rule in violations))
+                  all(markers[0] not in rule for rule in rules))
 
         unpinned = good.replace("@" + "a" * 40, "@v4")
         check("workflow unpinned rejected",
@@ -1035,15 +1065,15 @@ def run_self_test():
                 "  - run: " + scan_cmd,
                 "  - shell: bash -e {0}\n    run: " + scan_cmd)),
             ("quiet neighbour after",
-             good + "\n  - run: " + g + " 'pat' file.txt; echo -q"),
+             in_checks(g + " 'pat' file.txt; echo -q")),
             ("quiet neighbour before",
-             good + "\n  - run: echo -q && " + g + " 'pat' file.txt"),
+             in_checks("echo -q && " + g + " 'pat' file.txt")),
             ("second grep nonquiet",
-             good + "\n  - run: " + g + " -q 'a' f; " + g + " 'b' f"),
+             in_checks(g + " -q 'a' f; " + g + " 'b' f")),
             ("quiet as operand",
-             good + "\n  - run: " + g + " 'pat' -- -q"),
+             in_checks(g + " 'pat' -- -q")),
             ("quiet as pattern",
-             good + "\n  - run: " + g + " -e -q file.txt"),
+             in_checks(g + " -e -q file.txt")),
             ("heredoc scan", good.replace(
                 "  - run: " + scan_cmd,
                 "  - run: |\n      cat <<EOF\n      " + scan_cmd
@@ -1060,11 +1090,11 @@ def run_self_test():
                 "  - run: " + scan_cmd,
                 "  - continue-on-error: ${{ true }}\n    run: "
                 + scan_cmd)),
-            ("heredoc shell search", good + "\n  - run: |\n"
-             "      bash <<EOF\n      " + g + " -R 'pat' .\n"
-             "      EOF"),
-            ("unbalanced quote search", good + "\n  - run: |\n"
-             "      " + g + " -R 'pat' . '\n      '"),
+            ("heredoc shell search", in_checks(
+                "|\n          bash <<EOF\n          "
+                + g + " -R 'pat' .\n          EOF")),
+            ("unbalanced quote search", in_checks(
+                "|\n          " + g + " -R 'pat' . '\n          '")),
             ("job conditional",
              "jobs:\n  checks:\n    if: 'false'\n    " + good),
             # Dot R6 P2-1: shell control operators on the required
