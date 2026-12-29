@@ -44,7 +44,8 @@ jobs:
           python3 -m unittest -v test_bench_storage
       - name: Smoke + bench (seeded fixture, 1s heartbeat)
         run: |
-          python3 -m py_compile smoke_bench.py regression.py compat_probe.py bench_storage.py test_bench_storage.py
+          python3 -m py_compile smoke_bench.py regression.py compat_probe.py bench_storage.py test_bench_storage.py principal_fixture.py
+          python3 smoke_bench.py --principals ./mailbox-blood 100
           python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl
           MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.db \
             MAILBOX_BLOOD_IMPORT_JSONL=/tmp/mb-fixture.jsonl \
@@ -63,21 +64,21 @@ jobs:
           sleep 1
           python3 smoke_bench.py --persist-check http://127.0.0.1:18110 dummy-token
           kill "$(cat /tmp/mb.pid)"
-      - name: Regression 168 checks (bsqlite WAL/import/corrupt/concurrent, ack spacing, SSE decode, -32603, compat, PR2 headers)
+      - name: Regression (storage, protocol, principal authorization and SSE isolation)
         run: |
           set -o pipefail
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          python3 secret_scan.py --require-line /tmp/regression.out "RESULT ALL PASS (168 checks)"
-      - name: MCP compat probe 352 checks (simulator, dummy loopback; not a real client)
+          python3 secret_scan.py --require-line /tmp/regression.out "RESULT ALL PASS (255 checks)"
+      - name: MCP compat probe (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail
           python3 compat_probe.py ./mailbox-blood | tee /tmp/compat.out
-          python3 secret_scan.py --require-line /tmp/compat.out "RESULT ALL PASS (352 checks)"
+          python3 secret_scan.py --require-line /tmp/compat.out "RESULT ALL PASS (372 checks)"
       - name: Storage bench 1k/10k c1+c10 (numbers in log, method in BENCH.md)
         run: python3 bench_storage.py ./mailbox-blood 1000 10000
       - name: Required files + pins
         run: |
-          for f in main.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py secret_scan.py; do
+          for f in main.blood auth.blood package.blood README.md COMPARE.md COMPAT.md BENCH.md AGENTS.md LICENSE smoke_bench.py regression.py compat_probe.py principal_fixture.py secret_scan.py; do
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
           # Actions stay SHA-pinned and no search-tool invocation may

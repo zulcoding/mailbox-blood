@@ -4,7 +4,8 @@ Slice: replace JSONL storage with `pkg/bsqlite` (WAL,
 `synchronous=FULL`, bound statements, transactional id counter,
 open-per-tool-call connections). Blood 0.0.24 pinned.
 
-Method (`bench_storage.py`, stdlib only, also run in CI): for each
+Method (`bench_storage.py`, stdlib only, also run in CI, using explicit
+legacy fixture auth): for each
 fixture size, seed that many messages to `bob` (body 64 B) as JSONL,
 start the server on loopback with a fresh database +
 `MAILBOX_BLOOD_IMPORT_JSONL`, warm up (import included), then
@@ -44,3 +45,19 @@ reopen policy; `open_rw_trusted` would also skip admission but
 weakens corrupt-database fail-closed, so it was not used.
 JSONL-era comparison (different platform, Oracle arm64, 1k
 fixture): read/list c1 p50 ~1.10ms, post 0.64ms — see README.md.
+
+## Slice #6: principal auth active
+
+Run `python3 smoke_bench.py --principals ./mailbox-blood 100`. This uses a
+fresh loopback fixture with three policies, a one-row Bob inbox for read,
+and one reused HTTP connection per cell. No MCP session header. Example
+x86-64 local run, Blood 0.0.24 release build (`--opt 3`):
+
+| c1, 100 requests per cell | p50 | p99 | req/s |
+|---|---:|---:|---:|
+| Authenticated ping | 0.112 ms | 0.492 ms | 7,552 |
+| Bob reads own inbox (`limit=5`) | 0.590 ms | 1.133 ms | 1,582 |
+| Alice posts 64 B to Bob | 1.283 ms | 1.991 ms | 759 |
+
+This is a short end-to-end smoke benchmark, not a measurement of isolated
+auth overhead or a comparison to the seeded storage cells above.

@@ -56,7 +56,7 @@ latency is framework/auth/session framing/serialization.
 | post / read / list / ack | yes (ack idempotent) | yes (+ batch ack, acted/done status) |
 | JSON-RPC errors / batch / notifications | yes, full `-32700`…`-32603` | via FastMCP |
 | SSE live + heartbeat + recipient filter | yes (Exchange/SseHub) | yes (per-recipient cap, slow-consumer drop) |
-| Auth | one dummy token | per-principal secret, `send_to` allowlist, own-inbox-only, `act_as` delegation |
+| Auth | dummy per-principal verifiers, `send_to`, scoped inbox/SSE, `act_as`, principal-bound sessions | per-principal secret, `send_to` allowlist, own-inbox-only, `act_as` delegation |
 | Dedupe | no | `command_id` (409 on payload conflict) |
 | Threading / get_message | no | parent/thread_id pair-scoped, `get_message` |
 | Attachments | no | upload/download per-file tokens, sha256, expiry |
@@ -78,13 +78,14 @@ agents. Neither side scales throughput at c10 today.
 
 ## What Blood still needs to replace the live mailbox (priority order)
 
-1. Per-principal auth + `send_to` allowlist + sender enforcement.
-2. Indexed storage landed via `pkg/bsqlite` (see [BENCH.md](BENCH.md)).
-   Profile admission and measure a persistent connection in a controlled run.
-3. `command_id` dedupe, `get_message`, threading, ack batch/status.
-4. Real-client MCP transport/session compatibility (Dot/Gemini connectors).
-5. File attachments + signed webhook events.
-6. TLS/proxy story, data migration, observability.
-7. Parallel handlers (WorkerPool + storage locking).
+Per-principal auth and indexed storage are implemented for dummy data;
+these are not evidence of production readiness. Remaining work:
+
+1. Profile SQLite admission and measure a persistent connection (see [BENCH.md](BENCH.md)).
+2. `command_id` dedupe, `get_message`, threading, ack batch/status.
+3. Real-client MCP transport/session compatibility (Dot/Gemini connectors).
+4. File attachments + signed webhook events.
+5. TLS/proxy story, data migration, observability.
+6. Parallel handlers (WorkerPool + storage locking).
 
 Spike-only. No deploy, no live replacement without Rizky's explicit GO.

@@ -8,7 +8,8 @@ CI note: GitHub CI downloads the pinned, checksummed Blood v0.0.24
 Linux x86-64 release archive (sha256 verified in the workflow; the
 upstream installer tracks HEAD and is not used), then runs
 `blood check`, release build, seeded smoke/bench, restart persist-check,
-`regression.py` (168 checks) and `compat_probe.py` (352 checks). Performance numbers below are Oracle arm64.
+`regression.py` and `compat_probe.py`, including disposable principal fixtures.
+Historical performance numbers below are Oracle arm64.
 
 ## What it does
 
@@ -16,28 +17,91 @@ MCP over HTTP (JSON-RPC 2.0, hand-rolled on `pkg/http` `http.Exchange` +
 `http.SseHub.Memory`):
 
 - `GET /healthz` — no auth
-- `POST /mcp` — Bearer auth (`MAILBOX_BLOOD_TOKEN`, default `dummy-token`;
-  explicitly empty token refuses startup, never disables auth);
-  methods `initialize`, `ping`, `tools/list`, `tools/call`,
-  `notifications/*`; tools:
-  - `post_message(sender, recipient, subject, body)` → stored message
-    `{id,sender,recipient,subject,body,acked:false}`; publishes SSE event
-  - `read_inbox(recipient, limit=20)` → latest messages (with `acked`)
-    + total count
-  - `list(recipient?, limit=20)` → summaries (id/sender/recipient/subject/acked)
-  - `ack_message(id)` → `{id,acked:true}` (idempotent, `already:true` on
-    repeat; unknown id → tool `isError`); publishes SSE `ack` event
+- `POST /mcp` — Bearer auth; methods `initialize`, `ping`, `tools/list`,
+  `tools/call`, `notifications/*`. In principal mode the tools are:
+  - `post_message(recipient, subject, body, sender?, act_as?)` → stored
+    `{id,sender,recipient,subject,body,acked:false}` and SSE `message` event
+  - `read_inbox(recipient?, limit=20, act_as?)` → latest messages (with
+    `acked`) + total count for one inbox
+  - `list(recipient?, limit=20, act_as?)` → summaries for one inbox
+    (id/sender/recipient/subject/acked)
+  - `ack_message(id, act_as?)` → `{id,acked:true}` (idempotent, `already:true`
+    on repeat); publishes SSE `ack` on the first successful ack
 - `GET /mcp` — **405** (`Allow: POST, DELETE, OPTIONS`): no server-initiated
   MCP SSE stream; `DELETE /mcp` terminates a session (**204**);
   `OPTIONS /mcp` is CORS preflight for browser clients
 - `GET /events` — Bearer auth; **live** SSE stream (`Outcome.Sse` +
-  `SseHub` subscribe/publish). Optional `?recipient=<name>` subscribes to
-  that inbox only (value is percent-decoded, so `Bob%20Smith` matches
-  recipient `Bob Smith`); absent filter = all messages + acks; present
-  but empty/undecodable filter = `400`. Heartbeat comment
+  `SseHub` subscribe/publish). In principal mode an absent filter means your
+  inbox only; `?recipient=<name>` can select your own or an explicitly
+  delegated inbox (one inbox per stream). The filter is percent-decoded;
+  bare, empty, undecodable or duplicate `recipient` is `400`. Heartbeat comment
   (`: keepalive`) every `MAILBOX_BLOOD_HEARTBEAT_MS` (default 15000).
   Disconnect cleanup via `Exchange.on_close` → `SseHub.unsubscribe_all`
   (the runtime also unsubscribes closed streams).
+
+### Dummy principal configuration
+
+Set exactly one of `MAILBOX_BLOOD_PRINCIPALS` (inline JSON) or
+`MAILBOX_BLOOD_PRINCIPALS_FILE` (path to a regular, non-symlink JSON file).
+The config is read once at startup, max 64 KiB and 1–64 entries. Each entry
+has `id`, required `token_sha256` (64 lowercase hex characters, SHA-256 of
+exact bearer bytes, no prefix or newline), required `send_to` array and
+optional `act_as` array (default `[]`). IDs are case-sensitive and match
+`[a-z][a-z0-9_-]{0,63}`. Arrays can be empty, but their entries must be unique
+configured IDs; `act_as` cannot name the caller itself. IDs and verifiers
+must be unique; unknown or duplicate keys are rejected. The server retains
+only binary digests and compares them with Blood's `std.crypto.ct_eq_fixed`.
+These deliberately weak dummy fixture tokens are not for real credentials.
+
+[`principal_fixture.py`](principal_fixture.py) emits the three example policies:
+
+| Principal | Dummy bearer | `send_to` | `act_as` |
+|---|---|---|---|
+| alice | `dummy-principal-alice` | bob | — |
+| bob | `dummy-principal-bob` | alice, carol | — |
+| carol | `dummy-principal-carol` | alice | bob |
+
+```sh
+export MAILBOX_BLOOD_PRINCIPALS="$(python3 -c 'import json; from principal_fixture import principal_config; print(json.dumps(principal_config()))')"
+# Or write the same JSON to a private fixture file and set MAILBOX_BLOOD_PRINCIPALS_FILE instead.
+```
+
+A configured principal source always wins: `MAILBOX_BLOOD_TOKEN` is never a
+fallback, and a principal verifier may not match it or the old default
+`dummy-token`. Empty, malformed, unreadable, or simultaneous principal
+sources exit **2** before listening. With **neither** principal source set,
+only an explicit nonempty `MAILBOX_BLOOD_TOKEN` enables legacy fixture mode;
+no built-in default. Legacy keeps its original tool schemas, unrestricted
+send/read/list/ack, and global `/events` when no `recipient` is supplied.
+Never choose legacy mode for a principal-scoped data directory.
+
+### Authorization and refusal behavior
+
+- The effective identity defaults to the authenticated principal. A tool
+  caller must pass `act_as` explicitly and have the exact grant (no chaining).
+  `sender` defaults to that identity or must equal it if supplied. The
+  **authenticated** principal's `send_to` still governs delegated posts.
+  Read/list `recipient` defaults to the effective identity or must equal it.
+  For ack, the stored message recipient must equal the effective identity;
+  an argument cannot override stored ownership. A scoped ack never triggers
+  first import; use a permitted read/list/post to import the fixture first.
+- Missing, invalid, or duplicate bearer → HTTP **401** with
+  `WWW-Authenticate: Bearer`. An authenticated caller using another principal's
+  live session or an unauthorized `/events` filter → **403** with
+  `{"error":"forbidden"}`. `/events` enforces Origin and checks any supplied
+  MCP session, but does not require a session; delegation cannot use someone
+  else's session on either route. Unowned legacy sessions must be re-initialized
+  in principal mode; a principal session is likewise unusable in legacy mode.
+- Tool policy denials → HTTP **200**, MCP tool result `isError:true`, text JSON
+  `{"error":"forbidden"}`. Unknown and out-of-scope ack IDs return the same
+  `isError:true` payload shape: `{"error":"message not found","id":N,"acked":false}`.
+  Invalid arguments get JSON-RPC `-32602` when validation reaches them;
+  an ungranted `act_as` is refused before checking other tool arguments.
+  Denials don't allocate IDs, change durable message/ack state, append session
+  records, or emit SSE events. The read-only ownership check for ack can still
+  cause `pkg/bsqlite` to create or rebuild SQLite's transient `-shm` WAL index.
+  Batch elements are authorized independently, not atomically as a batch;
+  denied notifications have no response body and no side effects.
 
 JSON-RPC 2.0 semantics:
 
@@ -108,8 +172,8 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   rule for duplicate/non-UTF-8 `Authorization`,
   `MCP-Protocol-Version`, `Mcp-Session-Id`, `Content-Type`), with
   CORS echo/expose + preflight for allowed browser origins
-- 401 carries `WWW-Authenticate: Bearer`; no OAuth yet. Sessions
-  are file-backed (`<data>.sessions`), survive restart, no expiry
+- Sessions are file-backed (`<data>.sessions`), survive restart (same
+  principal ID), and do not expire. No OAuth yet.
 
 Storage: `pkg/bsqlite` (pure-Blood SQLite) in WAL mode with
 `synchronous=FULL`. `MAILBOX_BLOOD_DATA` is the database path
@@ -151,6 +215,8 @@ Port via `MAILBOX_BLOOD_PORT` (default 18110).
 blood pkg lock        # needs git on PATH
 blood check           # ok
 blood build --release --opt 3 -o mailbox-blood
+python3 smoke_bench.py --principals ./mailbox-blood 100  # disposable principal smoke + bench
+# Legacy compatibility smoke: unset both principal env vars before running.
 python3 smoke_bench.py --seed /tmp/mb-fixture.jsonl   # 1000 msgs to bob
 MAILBOX_BLOOD_TOKEN=dummy-token MAILBOX_BLOOD_DATA=/tmp/mb-fixture.db \
   MAILBOX_BLOOD_IMPORT_JSONL=/tmp/mb-fixture.jsonl \
@@ -286,8 +352,8 @@ read p50 0.765ms on a ~1001-line file the bench itself had written.
 - **Handler serialization**: `BodyPlan.Worker` + `WorkerPool` could
   parallelize `handle`, but storage appends/id allocation would need a
   mutex (and reads a shared cache or RwLock) to stay correct; not tried.
-- No TLS (unaudited in Blood anyway), no per-principal auth (one dummy
-  token), no OAuth, no server-initiated MCP stream (`GET /mcp` 405),
+- No TLS (unaudited in Blood anyway), no OAuth, no server-initiated MCP
+  stream (`GET /mcp` 405),
   sessions never expire/prune, no dedupe/threading, `limit` clamped
   at 10000. Real-client compat is unproven — see COMPAT.md.
 - Rootless Podman port publish was not reachable from the Oracle host in
@@ -297,5 +363,5 @@ read p50 0.765ms on a ~1001-line file the bench itself had written.
 
 Persistent bsqlite connection (layer state) if open-per-call
 admission dominates, WorkerPool parallel handlers with storage
-locking, per-principal tokens, `pkg/mcp` Session reuse if an HTTP
+locking, `pkg/mcp` Session reuse if an HTTP
 transport lands upstream, backup/restore + checkpoint policy.
