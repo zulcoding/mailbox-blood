@@ -23,6 +23,8 @@ import sys
 import tempfile
 import time
 
+from principal_fixture import without_auth_env
+
 TOKEN = "dummy-bench-token"
 N_C1 = 200
 N_C10 = 500
@@ -102,7 +104,8 @@ def run_size(binary, size):
                  "subject": f"seed-{i}", "body": "x" * 64,
                  "acked": False}) + "\n")
     port = free_port()
-    env = dict(os.environ, MAILBOX_BLOOD_TOKEN=TOKEN,
+    env = dict(without_auth_env(), MAILBOX_BLOOD_TOKEN=TOKEN,
+               MAILBOX_BLOOD_REQUIRE_SESSION="0",
                MAILBOX_BLOOD_DATA=os.path.join(tmp, "mailbox.db"),
                MAILBOX_BLOOD_IMPORT_JSONL=seed,
                MAILBOX_BLOOD_PORT=str(port),

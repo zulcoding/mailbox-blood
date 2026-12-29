@@ -89,8 +89,12 @@ Spawns disposable instances on loopback ports with crafted data files
      the returned id proven usable; recovery confirming read
      requires its own HTTP 200 and the message file is
      byte-identical across the broken-store notification.
+ 19. Principal auth: startup rejects malformed/ambiguous configuration;
+     message tools, batches and /events enforce inbox and delegation
+     policy without falling back to the legacy token or global stream.
 """
 import atexit
+from contextlib import ExitStack
 import http.client
 import json
 import os
@@ -104,6 +108,10 @@ import sys
 import tempfile
 import time
 
+from principal_fixture import (
+    PRINCIPAL_TOKENS, principal_config, principal_env, without_auth_env,
+)
+
 BIN = sys.argv[1]
 FAILURES = []
 CHECKS = [0]
@@ -111,7 +119,7 @@ CHECKS = [0]
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 168
+EXPECTED_CHECKS = 255
 
 
 def free_port():
@@ -431,11 +439,11 @@ def ping_result_ok(resp, rid):
             and resp["result"] == {})
 
 
-def tool_result_ok(resp, rid=1):
-    """Successful MCP tool call with the COMPLETE content shape
+def tool_result_ok(resp, rid=1, *, is_error=False):
+    """MCP tool result with the COMPLETE content shape
     this server emits: exact success envelope, result with
-    exactly {content, isError}, isError exactly False, content
-    exactly one item with exactly {type: "text", text: str}.
+    exactly {content, isError}, isError exactly `is_error`,
+    content exactly one item with exactly {type: "text", text: str}.
     An appended null item, an image-typed block carrying the
     text, or extra result/item members all fail -- validating
     only item zero accepted malformed store-recovery evidence
@@ -445,7 +453,7 @@ def tool_result_ok(resp, rid=1):
     result = resp.get("result")
     if not isinstance(result, dict) \
             or set(result) != {"content", "isError"} \
-            or result.get("isError") is not False:
+            or result.get("isError") is not is_error:
         return False
     content = result.get("content")
     return (isinstance(content, list) and len(content) == 1
@@ -702,7 +710,7 @@ class Server:
         last_err = None
         for _attempt in range(5):
             self.port = free_port()
-            env = dict(os.environ)
+            env = without_auth_env()
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
             env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
@@ -714,7 +722,11 @@ class Server:
                        MAILBOX_BLOOD_HEARTBEAT_MS="1000",
                        MAILBOX_BLOOD_REQUIRE_SESSION="0",
                        MAILBOX_BLOOD_ALLOWED_ORIGINS="")
-            env.update(self.extra_env)
+            for key, value in self.extra_env.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
             _popen_sigint_safe(
                 [BIN], env,
                 lambda proc: setattr(self, "proc", proc),
@@ -1108,7 +1120,7 @@ occupier = socket.socket()
 occupier.bind(("127.0.0.1", 0))
 occupier.listen(1)
 empty_port = occupier.getsockname()[1]
-env = dict(os.environ, MAILBOX_BLOOD_TOKEN="",
+env = dict(without_auth_env(), MAILBOX_BLOOD_TOKEN="",
            MAILBOX_BLOOD_DATA=with_data(""),
            MAILBOX_BLOOD_PORT=str(empty_port),
            MAILBOX_BLOOD_HEARTBEAT_MS="1000")
@@ -2437,6 +2449,352 @@ check("bsqlite import into non-empty DB fails, no silent merge",
       and "import" in resp.get("error", {}).get("message", ""),
       json.dumps(resp)[:160])
 srv.stop()
+
+def principal_startup_probe():
+    """Invalid config must exit 2 without touching fixture data."""
+    inline = "MAILBOX_BLOOD_PRINCIPALS"
+    file_var = "MAILBOX_BLOOD_PRINCIPALS_FILE"
+    legacy = "MAILBOX_BLOOD_TOKEN"
+    shared = "dummy-explicit-legacy"
+    alice, bob, carol = principal_config()
+    policy = json.dumps([alice, bob, carol])
+
+    def with_alice(**overrides):
+        return json.dumps([dict(alice, **overrides), bob, carol])
+
+    with tempfile.TemporaryDirectory(prefix="mailbox-principal-startup-") as tmp:
+        data = os.path.join(tmp, "mailbox.db")
+        good_file = os.path.join(tmp, "good.json")
+        bad_file = os.path.join(tmp, "bad.json")
+        large_file = os.path.join(tmp, "large.json")
+        link = os.path.join(tmp, "link.json")
+        fifo = os.path.join(tmp, "fifo")
+        with open(good_file, "w", encoding="utf-8") as f:
+            f.write(policy)
+        with open(bad_file, "w", encoding="utf-8") as f:
+            f.write("[")
+        with open(large_file, "w", encoding="utf-8") as f:
+            f.write(policy.ljust(64 * 1024 + 1))
+        os.symlink(good_file, link)
+        os.mkfifo(fifo)
+        cases = (
+            ("missing auth", {}),
+            ("empty legacy token", {legacy: ""}),
+            ("empty inline with legacy set", {inline: "", legacy: shared}),
+            ("empty file path with legacy set", {file_var: "", legacy: shared}),
+            ("simultaneous sources", {inline: policy, file_var: good_file}),
+            ("simultaneous sources with empty file path", {inline: policy, file_var: ""}),
+            ("invalid JSON with legacy set", {inline: "[", legacy: shared}),
+            ("invalid UTF-8 inline with legacy set", {inline: os.fsdecode(b"\xff"), legacy: shared}),
+            ("invalid UTF-8 file path with valid inline", {inline: policy, file_var: os.fsdecode(b"\xff")}),
+            ("trailing JSON document", {inline: policy + " {}"}),
+            ("non-array policy", {inline: "{}"}),
+            ("empty policy", {inline: "[]"}),
+            ("missing send_to", {inline: json.dumps([{
+                k: v for k, v in alice.items() if k != "send_to"
+            }, bob, carol])}),
+            ("duplicate object member", {inline: policy.replace(
+                '"id": "alice"', '"id": "alice", "id": "alice"', 1)}),
+            ("invalid id syntax", {inline: json.dumps([dict(alice, id="Alice", send_to=[])])}),
+            ("duplicate principal id", {inline: json.dumps([alice, bob, carol, dict(
+                alice, token_sha256="0" * 64)])}),
+            ("uppercase verifier", {inline: with_alice(token_sha256="A" * 64)}),
+            ("non-hex verifier", {inline: with_alice(token_sha256="g" * 64)}),
+            ("wrong-length verifier", {inline: with_alice(token_sha256="0" * 63)}),
+            ("duplicate verifier", {inline: with_alice(token_sha256=bob["token_sha256"])}),
+            ("send_to is not an array", {inline: with_alice(send_to="bob")}),
+            ("duplicate send_to", {inline: with_alice(send_to=["bob", "bob"])}),
+            ("unknown send_to", {inline: with_alice(send_to=["unknown"])}),
+            ("duplicate act_as", {inline: with_alice(act_as=["bob", "bob"])}),
+            ("unknown act_as", {inline: with_alice(act_as=["unknown"])}),
+            ("self act_as", {inline: with_alice(act_as=["alice"])}),
+            ("implicit legacy verifier", {inline: json.dumps(principal_config(
+                dict(PRINCIPAL_TOKENS, alice="dummy-token")))}),
+            ("configured legacy verifier", {legacy: shared, inline: json.dumps(
+                principal_config(dict(PRINCIPAL_TOKENS, alice=shared)))}),
+            ("more than 64 principals", {inline: json.dumps([
+                {"id": f"p{i}", "token_sha256": f"{i:064x}", "send_to": []}
+                for i in range(65)])}),
+            ("missing policy file", {file_var: os.path.join(tmp, "missing.json")}),
+            ("invalid policy file JSON", {file_var: bad_file, legacy: shared}),
+            ("oversized policy file", {file_var: large_file}),
+            ("symlink policy file", {file_var: link}),
+            ("directory policy file", {file_var: tmp}),
+            ("FIFO policy file", {file_var: fifo}),
+        )
+        for label, auth in cases:
+            # Never send a request on this port: a failure to exit is
+            # itself a test failure, not permission to probe an occupier.
+            env = dict(without_auth_env(), MAILBOX_BLOOD_DATA=data,
+                       MAILBOX_BLOOD_PORT=str(free_port()),
+                       MAILBOX_BLOOD_IMPORT_JSONL="")
+            env.update(auth)
+            started = []
+            try:
+                proc = _popen_sigint_safe(
+                    [BIN], env, started.append, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+                rc = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                rc = None
+            finally:
+                if started and started[0].poll() is None:
+                    started[0].kill()
+                    started[0].wait()
+            check(f"principals startup rejects {label} with exit 2",
+                  rc == 2 and not os.path.exists(data)
+                  and not os.path.exists(data + ".sessions"), f"rc={rc}")
+
+
+def principal_tool_request(name, arguments, rid):
+    return {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}
+
+
+def principal_policy_probe():
+    """Exercise scoped storage and events on a private, verified listener."""
+    tokens = {name: "dummy-" + secrets.token_hex(16) for name in PRINCIPAL_TOKENS}
+    legacy_token = "dummy-" + secrets.token_hex(16)
+    auth = principal_env({}, tokens=tokens)
+    path = with_data("")
+    with Server(path, {**auth, "MAILBOX_BLOOD_TOKEN": legacy_token}) as srv:
+        forbidden = {"error": "forbidden"}
+
+        def tool(actor, name, args):
+            status, headers, body = srv.call_h(
+                "POST", "/mcp", principal_tool_request(name, args, name),
+                token=tokens[actor])
+            resp = decode_json(body)
+            if status == 200 and json_media_ok(headers) and isinstance(resp, dict):
+                for is_error in (False, True):
+                    if tool_result_ok(resp, name, is_error=is_error):
+                        return is_error, tool_text_json(resp)
+            return None, resp
+
+        def post_args(recipient, subject, **extra):
+            return {"recipient": recipient, "subject": subject, "body": "b", **extra}
+
+        def record(mid, sender, recipient, subject, *, acked=False):
+            return {"id": mid, "sender": sender, "recipient": recipient,
+                    "subject": subject, "body": "b", "acked": acked}
+
+        def expected_inbox(reply, *expected, summaries=False):
+            failed, inbox = reply
+            if failed is not False or not inbox_payload_ok(inbox):
+                return False
+            rows = inbox["messages"]
+            return len(rows) == len(expected) and all(
+                isinstance(row, dict) and type(row.get("id")) is int
+                and row.get("acked") is msg["acked"]
+                and row == {k: v for k, v in msg.items() if not (summaries and k == "body")}
+                for row, msg in zip(rows, expected))
+
+        def missing_ack(reply, mid):
+            failed, payload = reply
+            return (failed is True and isinstance(payload, dict)
+                    and type(payload.get("id")) is int and payload.get("acked") is False
+                    and payload == {"error": "message not found", "id": mid, "acked": False})
+
+        def open_events(stack, route, token):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+            stack.callback(conn.close)
+            headers = {"Accept": "text/event-stream"}
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            conn.request("GET", route, headers=headers)
+            sock = conn.sock
+            return sock, stack.enter_context(conn.getresponse())
+
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        for label, token in (("no bearer", None), ("old default", "dummy-token"),
+                             ("configured legacy bearer", legacy_token),
+                             ("verifier used as bearer", principal_config(tokens)[0]["token_sha256"])):
+            status, h, _ = srv.call_h("POST", "/mcp", ping, token=token)
+            check(f"principals /mcp rejects {label} with a Bearer challenge",
+                  status == 401 and h.all("www-authenticate") == ["Bearer"], str(status))
+            # A regression that accepts the token would make r.read()
+            # wait for the SSE stream forever, so test only its head.
+            with ExitStack() as streams:
+                _, response = open_events(streams, "/events", token)
+                h = Headers(response.getheaders())
+                check(f"principals /events rejects {label} with a Bearer challenge",
+                      response.status == 401 and h.all("www-authenticate") == ["Bearer"],
+                      str(response.status))
+
+        for label, actor, args in (
+                ("spoofed sender", "alice", post_args("bob", "denied", sender="bob")),
+                ("outside send_to", "alice", post_args("carol", "denied")),
+                ("unknown recipient", "alice", post_args("unknown", "denied")),
+                ("undelegated act_as", "alice", post_args("bob", "denied", act_as="bob")),
+                ("self act_as", "alice", post_args("bob", "denied", act_as="alice")),
+                ("delegated sender mismatch", "carol", post_args("alice", "denied", act_as="bob", sender="carol")),
+                ("delegation cannot borrow send_to", "carol", post_args("carol", "denied", act_as="bob"))):
+            reply = tool(actor, "post_message", args)
+            check(f"principals post denies {label}", reply == (True, forbidden), repr(reply))
+
+        # No denial may start the database or consume the first message id.
+        check("principals rejected writes leave the database absent",
+              not os.path.exists(srv.db_path))
+        to_bob = record(1, "alice", "bob", "to-bob")
+        to_alice = record(2, "bob", "alice", "to-alice")
+        to_carol = record(3, "bob", "carol", "to-carol")
+        for actor, msg, extra in (("alice", to_bob, {}),
+                                  ("carol", to_alice, {"act_as": "bob"}),
+                                  ("bob", to_carol, {"sender": "bob"})):
+            failed, posted = tool(actor, "post_message", post_args(
+                msg["recipient"], msg["subject"], **extra))
+            check(f"principals {actor} posts as {msg['sender']} to {msg['recipient']}",
+                  failed is False and isinstance(posted, dict) and posted == msg
+                  and type(posted.get("id")) is int and posted.get("acked") is False,
+                  repr(posted))
+
+        for name, summaries in (("read_inbox", False), ("list", True)):
+            for label, actor, args, msg in (
+                    ("only own by default", "bob", {}, to_bob),
+                    ("matching explicit recipient", "alice", {"recipient": "alice"}, to_alice),
+                    ("delegate still defaults to own", "carol", {}, to_carol),
+                    ("delegate explicitly selects bob", "carol", {"act_as": "bob", "recipient": "bob"}, to_bob)):
+                reply = tool(actor, name, args)
+                check(f"principals {name} {label}",
+                      expected_inbox(reply, msg, summaries=summaries), repr(reply))
+            for label, actor, args in (
+                    ("foreign recipient", "alice", {"recipient": "bob"}),
+                    ("no implicit delegation", "carol", {"recipient": "bob"}),
+                    ("recipient outside effective inbox", "carol", {"act_as": "bob", "recipient": "carol"})):
+                reply = tool(actor, name, args)
+                check(f"principals {name} denies {label}", reply == (True, forbidden), repr(reply))
+
+        for label, actor, args in (
+                ("foreign id", "alice", {"id": 1}),
+                ("recipient is not an ownership override", "alice", {"id": 1, "recipient": "bob"}),
+                ("no implicit delegation", "carol", {"id": 1}),
+                ("unknown id", "bob", {"id": 999999})):
+            reply = tool(actor, "ack_message", args)
+            check(f"principals ack {label} is indistinguishable from not found",
+                  missing_ack(reply, args["id"]), repr(reply))
+        # An idle committed WAL can require rebuilding the transient SHM
+        # index. Neither the main DB nor WAL may be rewritten by a denial.
+        leave_committed_wal(srv.db_path, 1)
+        durable = (srv.db_path, srv.db_path + "-wal")
+        before = tuple(map(db_bytes, durable))
+        reply = tool("alice", "ack_message", {"id": 1})
+        check("principals denied ack leaves idle main DB and committed WAL unchanged",
+              missing_ack(reply, 1) and tuple(map(db_bytes, durable)) == before, repr(reply))
+        to_bob = dict(to_bob, subject="wal-only")
+        reply = tool("bob", "read_inbox", {})
+        check("principals denied acks did not mark bob's message",
+              expected_inbox(reply, to_bob), repr(reply))
+        for actor, mid, extra in (("carol", 1, {"act_as": "bob"}), ("alice", 2, {})):
+            failed, payload = tool(actor, "ack_message", {"id": mid, **extra})
+            check(f"principals {actor} may ack effective inbox message {mid}",
+                  failed is False and isinstance(payload, dict)
+                  and type(payload.get("id")) is int and payload.get("acked") is True
+                  and payload == {"id": mid, "acked": True}, repr(payload))
+        reply = tool("alice", "ack_message", {"id": 1})
+        check("principals already-acked foreign id still not found",
+              missing_ack(reply, 1), repr(reply))
+        reply = tool("bob", "read_inbox", {})
+        check("principals delegated ack is visible to the owner",
+              expected_inbox(reply, dict(to_bob, acked=True)), repr(reply))
+
+        # A delegate's effective identity is per element, not mutable
+        # batch state; notification denials must not mutate storage either.
+        batch = [principal_tool_request("post_message", post_args(
+                    "alice", "batch-allowed", act_as="bob"), "allowed"),
+                 principal_tool_request("post_message", post_args(
+                    "alice", "batch-wrong-sender", sender="bob"), "denied"),
+                 principal_tool_request("read_inbox", {}, "own"),
+                 principal_tool_request("post_message", post_args(
+                     "carol", "batch-denied-notification", act_as="bob"), 4)]
+        del batch[-1]["id"]
+        status, h, body = srv.call_h("POST", "/mcp", batch, token=tokens["carol"])
+        replies = decode_json(body)
+        batch_msg = record(4, "bob", "alice", "batch-allowed")
+        check("principals batch enforces per-element authorization and correlation",
+              status == 200 and json_media_ok(h) and isinstance(replies, list)
+              and len(replies) == 3
+              and tool_result_ok(replies[0], "allowed")
+              and tool_text_json(replies[0]) == batch_msg
+              and tool_result_ok(replies[1], "denied", is_error=True)
+              and tool_text_json(replies[1]) == forbidden
+              and tool_result_ok(replies[2], "own")
+              and expected_inbox((False, tool_text_json(replies[2])), to_carol), body[:300])
+        reply_alice = tool("alice", "read_inbox", {})
+        reply_carol = tool("carol", "read_inbox", {})
+        check("principals batch commits only the allowed write",
+              expected_inbox(reply_alice, dict(to_alice, acked=True), batch_msg)
+              and expected_inbox(reply_carol, to_carol), repr((reply_alice, reply_carol)))
+
+        for actor, recipient in (("alice", "bob"), ("carol", "alice"), ("alice", "unknown")):
+            with ExitStack() as streams:
+                _, response = open_events(streams, f"/events?recipient={recipient}",
+                                          tokens[actor])
+                check(f"principals /events denies {actor} selecting {recipient}",
+                      response.status == 403, str(response.status))
+
+        def read_events(sock, response):
+            deadline = time.monotonic() + 0.6
+            frames, event = [], {}
+            if response.status != 200:
+                return frames
+            while (remaining := deadline - time.monotonic()) > 0:
+                sock.settimeout(remaining)
+                try:
+                    line = response.readline()
+                except (TimeoutError, socket.timeout):
+                    break
+                if not line:
+                    break
+                line = line.rstrip(b"\r\n").decode("utf-8")
+                if not line:
+                    if event:
+                        frames.append(event)
+                        event = {}
+                elif not line.startswith(":"):
+                    key, _, value = line.partition(":")
+                    if key in event:
+                        event["duplicate"] = key
+                    event[key] = value.removeprefix(" ")
+            return frames
+
+        # Publish to alice before bob, then ack bob: default /events
+        # must not be global, nor may delegation silently broaden it.
+        with ExitStack() as streams:
+            subscriptions = [(label, *open_events(streams, route, tokens[actor]))
+                             for label, actor, route in (
+                                 ("alice owns alice", "alice", "/events"),
+                                 ("bob owns bob", "bob", "/events"),
+                                 ("carol owns carol by default", "carol", "/events"),
+                                 ("carol explicitly selects bob", "carol", "/events?recipient=bob"))]
+            event_alice = record(5, "bob", "alice", "event-alice")
+            event_bob = record(6, "alice", "bob", "event-bob")
+            tool("bob", "post_message", post_args("alice", "event-alice"))
+            tool("alice", "post_message", post_args("bob", "event-bob"))
+            tool("bob", "ack_message", {"id": 6})
+            # A positive event for carol also proves the default
+            # delegate stream is correctly scoped, not a dead stream.
+            event_carol = record(7, "bob", "carol", "event-carol")
+            tool("bob", "post_message", post_args("carol", "event-carol"))
+            ack_event = {"id": 6, "acked": True}
+            alice_frames = [("message", event_alice)]
+            bob_frames = [("message", event_bob), ("ack", ack_event)]
+            carol_frames = [("message", event_carol)]
+            expected = (alice_frames, bob_frames, carol_frames, bob_frames)
+            for (label, sock, response), want in zip(subscriptions, expected):
+                media = Headers(response.getheaders())
+                frames = read_events(sock, response)
+                check(f"principals /events {label}: only scoped messages and acks",
+                      response.status == 200 and media.count("content-type") == 1
+                      and parse_media_type(media.get("content-type")) == "text/event-stream"
+                      and len(frames) == len(want)
+                      and all(set(frame) == {"event", "id", "data"}
+                              and frame["event"] == kind and frame["id"] == str(data["id"])
+                              and decode_json(frame["data"]) == data
+                              for frame, (kind, data) in zip(frames, want)), repr(frames))
+
+
+principal_startup_probe()
+principal_policy_probe()
 
 _temp_snapshot = list(_TEMP_FILES) + [p + suffix
                                       for p in _TEMP_FILES

@@ -6,6 +6,8 @@ Usage:
   smoke_bench.py [base_url] [token] [n]     full smoke, SSE live, bench c1+c10
   smoke_bench.py --persist-check [base_url] [token]
       after a restart: the smoke message must still be readable + acked
+  smoke_bench.py --principals [binary] [n]
+      start a disposable loopback server; principal smoke + short c1 bench
 
 Server must run with MAILBOX_BLOOD_HEARTBEAT_MS=1000 (heartbeat assert
 waits 3s), MAILBOX_BLOOD_DATA pointing at a fresh database path and
@@ -18,18 +20,23 @@ runs before post bench so the fixture stays ~1000 rows for reads.
 """
 import http.client
 import json
+from pathlib import Path
+import secrets
 import socket
 import statistics
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 PERSIST = "--persist-check" in sys.argv
-BASE = ARGS[0] if len(ARGS) > 0 else "http://127.0.0.1:18110"
-TOKEN = ARGS[1] if len(ARGS) > 1 else "dummy-token"
-N = int(ARGS[2]) if len(ARGS) > 2 else 1000
+PRINCIPALS = "--principals" in sys.argv
+BASE = ARGS[0] if ARGS and not PRINCIPALS else "http://127.0.0.1:18110"
+TOKEN = ARGS[1] if len(ARGS) > 1 and not PRINCIPALS else "dummy-token"
+N = int(ARGS[2]) if len(ARGS) > 2 and not PRINCIPALS else 1000
 u = urllib.parse.urlparse(BASE)
 FAILURES = []
 
@@ -78,13 +85,13 @@ def call(c, method, path, body=None, token=TOKEN):
     return raw(c, method, path, json.dumps(body) if body is not None else None, token)
 
 
-def rpc(c, method, params=None, rid=1, omit_id=False):
+def rpc(c, method, params=None, rid=1, omit_id=False, token=TOKEN):
     body = {"jsonrpc": "2.0", "method": method}
     if not omit_id:
         body["id"] = rid
     if params is not None:
         body["params"] = params
-    status, data = call(c, "POST", "/mcp", body)
+    status, data = call(c, "POST", "/mcp", body, token=token)
     return status, strict_loads(data) if data else None
 
 
@@ -112,8 +119,8 @@ def tool_shape_ok(resp, rid=1, expect_is_error=False):
             and isinstance(content[0].get("text"), str))
 
 
-def tool(c, name, args, rid=1, expect_is_error=False):
-    status, resp = rpc(c, "tools/call", {"name": name, "arguments": args}, rid)
+def tool(c, name, args, rid=1, expect_is_error=False, token=TOKEN):
+    status, resp = rpc(c, "tools/call", {"name": name, "arguments": args}, rid, token=token)
     assert status == 200 and tool_shape_ok(resp, rid, expect_is_error), (status, resp)
     text = resp["result"]["content"][0]["text"]
     return status, resp, strict_loads(text)
@@ -481,6 +488,88 @@ def bench():
     bench_one("post_message body64", post, 10, N)
 
 
+def principal_smoke_bench(binary, n):
+    from principal_fixture import PRINCIPAL_TOKENS, principal_env
+
+    global u
+    # A stale/replacement process on this port won't know these dummy tokens.
+    tokens = {name: f"{dummy}-{secrets.token_hex(16)}"
+              for name, dummy in PRINCIPAL_TOKENS.items()}
+    alice, bob = tokens["alice"], tokens["bob"]
+    with tempfile.TemporaryDirectory(prefix="mb-principal-smoke-") as tmp:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        u = urllib.parse.urlparse(f"http://127.0.0.1:{port}")
+        env = principal_env(tokens=tokens)
+        env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
+        env.update(MAILBOX_BLOOD_PORT=str(port), MAILBOX_BLOOD_DATA=str(Path(tmp) / "mailbox.db"),
+                   MAILBOX_BLOOD_REQUIRE_SESSION="0")
+        with subprocess.Popen([str(Path(binary).resolve())], env=env) as proc:
+            try:
+                deadline = time.monotonic() + 5
+                while True:
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("principal fixture did not start")
+                    c = conn(timeout=1)
+                    try:
+                        status, data = call(c, "GET", "/healthz", token=None)
+                        break
+                    except (OSError, http.client.HTTPException):
+                        time.sleep(0.025)
+                    finally:
+                        c.close()
+                check("principals: healthz", status == 200 and strict_loads(data) == {
+                    "status": "ok", "service": "mailbox-blood"})
+                ping = {"jsonrpc": "2.0", "method": "ping", "id": 1}
+                c = conn()
+                try:
+                    for label, value in [("missing bearer", None), ("legacy dummy bearer", "dummy-token")]:
+                        status, data = call(c, "POST", "/mcp", ping, token=value)
+                        check(f"principals: {label} -> 401", status == 401 and
+                              strict_loads(data) == {"error": "unauthorized"})
+                    # Verify the target speaks principal policy before writing.
+                    _, _, denied = tool(c, "list", {"recipient": "bob"}, token=alice,
+                                        expect_is_error=True)
+                    check("principals: cross-inbox list forbidden", denied == {"error": "forbidden"})
+                    if FAILURES:
+                        return
+                    post = {"recipient": "bob", "subject": "principal smoke", "body": "x" * 64}
+                    _, _, msg = tool(c, "post_message", post, token=alice)
+                    _, _, inbox = tool(c, "read_inbox", {}, token=bob)
+                    check("principals: Alice posts -> Bob reads own inbox",
+                          msg == {**post, "id": 1, "sender": "alice", "acked": False}
+                          and inbox == {"count": 1, "messages": [msg]})
+                    _, _, ack = tool(c, "ack_message", {"id": msg["id"]}, token=bob)
+                    check("principals: Bob acks own message", ack == {"id": msg["id"], "acked": True})
+                finally:
+                    c.close()
+
+                def auth_ping(c, i):
+                    assert rpc(c, "ping", rid=i, token=alice) == (200, {"jsonrpc": "2.0", "id": i, "result": {}})
+
+                def own_read(c, i):
+                    _, _, result = tool(c, "read_inbox", {"limit": 5}, rid=i, token=bob)
+                    assert result["count"] == 1 and result["messages"][0]["acked"] is True
+
+                def allowed_post(c, i):
+                    _, _, result = tool(c, "post_message", post, rid=i, token=alice)
+                    assert result["sender"] == "alice" and result["recipient"] == "bob" and result["id"] > 1
+
+                if not FAILURES:
+                    bench_one("principal ping", auth_ping, 1, n)
+                    bench_one("principal own read limit=5", own_read, 1, n)
+                    bench_one("principal allowed post body64", allowed_post, 1, n)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+
+
 def persist_check():
     c = conn()
     _, _, inbox = tool(c, "read_inbox", {"recipient": "bob", "limit": 10000})
@@ -503,7 +592,12 @@ if __name__ == "__main__":
     if "--seed" in sys.argv:
         seed(sys.argv[sys.argv.index("--seed") + 1])
         sys.exit(0)
-    if PERSIST:
+    if PRINCIPALS:
+        n = int(ARGS[1]) if len(ARGS) > 1 else 100
+        if n < 1 or len(ARGS) > 2:
+            sys.exit("usage: smoke_bench.py --principals [binary] [positive n]")
+        principal_smoke_bench(ARGS[0] if ARGS else "./mailbox-blood", n)
+    elif PERSIST:
         persist_check()
     else:
         smoke()

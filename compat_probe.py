@@ -22,6 +22,7 @@ Usage:
                                            (incl. delayed child) +
                                            restart persistence +
                                            session-store failure +
+                                           principal session ownership +
                                            URL-mode validation/token/
                                            replacement + assertion floor)
   compat_probe.py --expect-unauthorized http://127.0.0.1:PORT token
@@ -61,6 +62,8 @@ import tempfile
 import threading
 import time
 
+from principal_fixture import PRINCIPAL_TOKENS, principal_env, without_auth_env
+
 TOKEN = "dummy-token"
 FAILURES = []
 CHECKS = [0]
@@ -71,7 +74,7 @@ CHECKS = [0]
 # run below EXPECTED_TOTAL_CHECKS, failing both (and CI greps the
 # exact RESULT line). Update deliberately when adding checks.
 EXPECTED_PROBE_CHECKS = 132
-EXPECTED_TOTAL_CHECKS = 352
+EXPECTED_TOTAL_CHECKS = 372
 
 ACCEPT_BOTH = "application/json, text/event-stream"
 
@@ -1473,10 +1476,11 @@ class Spawned:
     """
 
     def __init__(self, binary, strict=False, data=None, extra_env=None,
-                 token=None, port=None):
+                 token=None, port=None, principal=None):
         self.binary = binary
         self.strict = strict
         self.extra_env = extra_env or {}
+        self.principal = principal
         self.token = token if token is not None \
             else "dummy-" + secrets.token_hex(16)
         self.owns_data = data is None
@@ -1520,12 +1524,13 @@ class Spawned:
         last_err = None
         for _attempt in range(5):
             self.port = self.forced_port or free_port()
-            env = dict(os.environ)
+            env = without_auth_env()
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
             env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
-            env.update(MAILBOX_BLOOD_TOKEN=self.token,
-                       MAILBOX_BLOOD_DATA=self.data,
+            if self.principal is None:
+                env["MAILBOX_BLOOD_TOKEN"] = self.token
+            env.update(MAILBOX_BLOOD_DATA=self.data,
                        MAILBOX_BLOOD_PORT=str(self.port),
                        MAILBOX_BLOOD_HEARTBEAT_MS="1000",
                        MAILBOX_BLOOD_REQUIRE_SESSION="1" if self.strict else "0",
@@ -1625,10 +1630,11 @@ class Spawned:
         # negotiated version exactly: a first-token-only match
         # passed a record rewritten to another version, whose
         # session then 400s under the advertised version.
-        if f"+{sid} 2025-06-18" not in recorded:
+        owner = "" if self.principal is None else f" {self.principal}"
+        if f"+{sid} 2025-06-18{owner}" not in recorded:
             raise _ProtocolSpawn(
                 "port answered by an unrelated instance "
-                "(session/version not in own .sessions file)")
+                "(session/version/owner not in own .sessions file)")
         # And the returned id must be usable under the
         # advertised version, like every other initialize path.
         if not session_usable(cli, sid, "2025-06-18"):
@@ -2249,6 +2255,145 @@ def store_failure_probe(binary):
         srv.stop()
 
 _URL_TARGET_RE = re.compile(r"http://127\.0\.0\.1:([0-9]+)(/mcp)?")
+
+
+def principal_session_probe(binary):
+    """Sessions belong to authenticated identities, not delegated inboxes."""
+    with tempfile.TemporaryDirectory(prefix="mailbox-principal-compat-") as tmp:
+        data = os.path.join(tmp, "mailbox.db")
+        sidecar = data + ".sessions"
+        # Seed via a real legacy initialize rather than a hand-written
+        # record: this is an upgrade across the deployed storage format.
+        old = Spawned(binary, data=data)
+        old.stop(cleanup=False)
+        old_sid, = old.issued_ids
+        legacy_record = db_bytes(sidecar)
+        check("[principals] legacy session creation has no owner",
+              legacy_record == f"+{old_sid} 2025-06-18\n".encode())
+
+        tokens = {name: "dummy-" + secrets.token_hex(16) for name in PRINCIPAL_TOKENS}
+        policy_file = os.path.join(tmp, "policy.json")
+        auth = principal_env({}, tokens=tokens, config_file=policy_file)
+        srv = Spawned(binary, strict=True, data=data, extra_env=auth,
+                      token=tokens["bob"], principal="bob")
+        try:
+            srv.issued_ids.add(old_sid)
+            bob_sid, = srv.issued_ids - {old_sid}
+            bob = Client(srv.port, tokens["bob"], issued=srv.issued_ids)
+            carol = Client(srv.port, tokens["carol"], issued=srv.issued_ids)
+            bob_h = session_headers(bob_sid)
+            ping = {"jsonrpc": "2.0", "id": "ping", "method": "ping"}
+
+            def stream_head(cli, path, headers):
+                # Read just the head even on an erroneous 200/SSE;
+                # a failure must not wait for the stream to finish.
+                conn = http.client.HTTPConnection("127.0.0.1", cli.port, timeout=5)
+                try:
+                    conn.request("GET", path, headers={
+                        "Authorization": f"Bearer {cli.token}",
+                        "Accept": "text/event-stream", **headers})
+                    with conn.getresponse() as resp:
+                        return resp.status, Headers(resp.getheaders())
+                finally:
+                    conn.close()
+
+            status, _, _ = bob.rpc("ping")
+            check("[principals] strict MCP POST still requires a session",
+                  status == 400, str(status))
+            status, h, reply = bob.rpc("tools/list", headers=bob_h)
+            scoped_properties = {
+                "post_message": ({"sender": "string", "recipient": "string", "subject": "string", "body": "string"}, {"recipient", "subject", "body"}),
+                "read_inbox": ({"recipient": "string", "limit": "integer"}, set()),
+                "list": ({"recipient": "string", "limit": "integer"}, set()),
+                "ack_message": ({"id": "integer"}, {"id"}),
+            }
+
+            def scoped_schema_ok(resp):
+                if not jsonrpc_result_ok(resp, 1) or not isinstance(resp["result"], dict):
+                    return False
+                tools = resp["result"].get("tools")
+                if not isinstance(tools, list) or len(tools) != len(scoped_properties):
+                    return False
+                seen = set()
+                for tool in tools:
+                    if not isinstance(tool, dict) or type(tool.get("name")) is not str:
+                        return False
+                    name = tool["name"]
+                    schema = tool.get("inputSchema")
+                    if name not in scoped_properties or name in seen or not isinstance(schema, dict):
+                        return False
+                    seen.add(name)
+                    props, required = scoped_properties[name]
+                    expected = {p: {"type": kind} for p, kind in dict(props, act_as="string").items()}
+                    actual_required = schema.get("required", [])
+                    if (schema.get("type") != "object" or schema.get("properties") != expected
+                            or not isinstance(actual_required, list)
+                            or len(actual_required) != len(required)
+                            or not all(type(p) is str and p in required for p in actual_required)
+                            or len(set(actual_required)) != len(required)):
+                        return False
+                return True
+
+            check("[principals] tools/list advertises scoped optional arguments",
+                  status == 200 and json_media_ok(h) and scoped_schema_ok(reply),
+                  json.dumps(reply)[:160])
+
+            before = set(srv.issued_ids)
+            status, h, reply = carol.initialize(rid="carol-init")
+            carol_sid = h.get("mcp-session-id", "")
+            check("[principals] carol initializes a fresh usable own session",
+                  initialize_reply_ok(status, h, reply, "carol-init", "2025-06-18", before)
+                  and session_usable(carol, carol_sid), str(status))
+            carol_h = session_headers(carol_sid)
+            sessions = db_bytes(sidecar)
+            check("[principals] creation stores version and authenticated owner exactly",
+                  sessions == (f"+{old_sid} 2025-06-18\n"
+                               f"+{bob_sid} 2025-06-18 bob\n"
+                               f"+{carol_sid} 2025-06-18 carol\n").encode(),
+                  repr(sessions))
+
+            for label, borrowed in (("bob's delegated inbox owner", bob_h),
+                                    ("unowned legacy session", session_headers(old_sid))):
+                # Always offer acceptable media so the 403 demonstrates
+                # session ownership, not a masking Accept error.
+                for method, body in (("POST", ping), ("GET", None), ("DELETE", None)):
+                    status, h, _ = carol.call(method, body=body, headers={
+                        "Accept": ACCEPT_BOTH, **borrowed})
+                    check(f"[principals] carol /mcp {method} rejects {label}",
+                          status == 403 and no_issuance_ok(h), str(status))
+                status, h = stream_head(carol, "/events?recipient=bob", borrowed)
+                check(f"[principals] carol /events rejects {label}",
+                      status == 403 and no_issuance_ok(h), str(status))
+            status, h, _ = carol.initialize(headers=bob_h)
+            check("[principals] borrowed session cannot reinitialize or mutate history",
+                  status == 403 and no_issuance_ok(h) and db_bytes(sidecar) == sessions,
+                  str(status))
+
+            status, h = stream_head(carol, "/events?recipient=bob", carol_h)
+            check("[principals] own session may subscribe to a delegated inbox",
+                  status == 200 and parse_media_type(h.get("content-type")) == "text/event-stream",
+                  str(status))
+            status, h = stream_head(bob, "/events?recipient=bob", bob_h)
+            check("[principals] inbox owner may subscribe with own session",
+                  status == 200 and parse_media_type(h.get("content-type")) == "text/event-stream",
+                  str(status))
+
+            srv.restart()
+            bob.port = carol.port = srv.port
+            check("[principals] both owners retain their sessions after restart",
+                  session_usable(bob, bob_sid) and session_usable(carol, carol_sid))
+            status, _, _ = carol.rpc("ping", headers=bob_h)
+            check("[principals] restart does not remove the owner check", status == 403, str(status))
+            before_delete = db_bytes(sidecar)
+            status, _, body = bob.call("DELETE", headers=bob_h)
+            check("[principals] owner DELETE appends only the tombstone",
+                  status == 204 and body == ""
+                  and tombstone_append_ok(before_delete, db_bytes(sidecar), bob_sid), str(status))
+            status, _, _ = bob.rpc("ping", headers=bob_h)
+            check("[principals] owner sees terminated id as unknown; sibling is usable",
+                  status == 404 and session_usable(carol, carol_sid), str(status))
+        finally:
+            srv.stop()
 
 
 def parse_url_target(target):
@@ -2938,6 +3083,7 @@ def main():
         persistence_probe(target)
         store_failure_probe(target)
         origin_null_probe(target)
+        principal_session_probe(target)
         # Independent floor, not the count this run happened to
         # produce: a removed shared assertion fails here.
         url_mode_probe(target, EXPECTED_PROBE_CHECKS)

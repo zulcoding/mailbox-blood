@@ -34,8 +34,11 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   the client re-initializes **without** the id attached, and the
   fresh id differs from every previously issued one, startup
   identity ids included). An
-  `initialize` carrying a *live* id re-issues fresh and leaves the
-  old session alone. A known session whose
+  `initialize` carrying the caller's own *live* id re-issues fresh
+  and leaves the old session alone. A live session owned by another
+  principal or auth mode returns **403** with no issuance or
+  termination; a delegated tool identity never transfers session
+  ownership. A known session whose
   `MCP-Protocol-Version` header differs from the negotiated
   version gets **400** — live-id `initialize` included, with no
   session issued. A session-store I/O failure or corrupt
@@ -52,7 +55,8 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   and the same id works again once the store is restored
   (probe `[store]` + regression section 13).
   Sessions are file-backed (`<data>.sessions`, append-only
-  `+id version` / `-id` records) and survive restart (probe +
+  `+id version principal` / `-id` records, omitting `principal`
+  for legacy sessions) and survive restart (probe +
   regression restart sections: session usable after restart,
   terminated session still 404 after a second restart); there is
   no expiry or pruning yet, so the file grows unboundedly.
@@ -137,9 +141,13 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   calls — and `OPTIONS /mcp` preflight answers 204 with the full
   required method/header sets. Behind a TLS-terminating proxy the
   real browser origin must be allowlisted explicitly.
-- **Auth**: one static Bearer token; 401 carries
-  `WWW-Authenticate: Bearer`. No OAuth 2.1 / protected-resource
-  metadata, no per-principal tokens.
+- **Auth**: dummy per-principal Bearer verifiers with scoped sender,
+  recipient, ack, and live SSE access ([policy and setup](README.md#dummy-principal-configuration)).
+  Unauthenticated calls get **401** with `WWW-Authenticate: Bearer`;
+  authorized transport with a denied tool action returns HTTP **200**
+  and MCP `isError:true`. Explicit shared-token fixture mode retains
+  the prior `tools/list` schemas and is disabled when principals are
+  configured. No OAuth 2.1 / protected-resource metadata.
 - **Batches**: still accepted (2025-03-26/legacy affordance;
   2025-06-18 bodies are a single message). A batch never issues a
   session, even if it contains `initialize`. On session-store
@@ -207,14 +215,13 @@ python3 compat_probe.py http://127.0.0.1:18110 dummy-token
                                             # already-running DUMMY only
 ```
 
-Binary mode is **352 checks** at this head (132 default + 132
+Binary mode is **372 checks** at this head (132 default + 132
 strict + 20 harness self-tests + 8 occupied-port identity + 10
 restart persistence + 22 session-store
 failure/corruption/inconsistent-history/batch + 3 opaque-Origin
-allowlist-override + 24
-URL-mode validation/token/replacement + 1 assertion floor; the
-probe prints its own exact count,
-`RESULT ALL PASS (352 checks)`, and literal floor constants
+allowlist-override + 24 URL-mode validation/token/replacement +
+20 principal/session checks + 1 assertion floor; the probe prints
+its exact count, `RESULT ALL PASS (372 checks)`, and literal floor constants
 (`EXPECTED_PROBE_CHECKS`/`EXPECTED_TOTAL_CHECKS`, independent of
 the run) fail it if a shared assertion is removed). Spawned instances use free
 loopback ports and prove listener ownership before sending any
