@@ -115,11 +115,12 @@ from principal_fixture import (
 BIN = sys.argv[1]
 FAILURES = []
 CHECKS = [0]
+ROOT_PERMISSION_SKIPS = []
 
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 332
+EXPECTED_CHECKS = 346
 
 
 def free_port():
@@ -135,6 +136,14 @@ def check(label, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  {detail}" if detail else ""))
     if not cond:
         FAILURES.append(label)
+
+
+def skip_permission_checks_as_root(label, count):
+    if os.geteuid() != 0:
+        return False
+    ROOT_PERMISSION_SKIPS.append(count)
+    print(f"SKIP {label}: euid=0 bypasses directory permissions ({count} checks)")
+    return True
 
 
 def _ows_strip(value):
@@ -504,7 +513,7 @@ def tools_list_ok(resp, rid=1):
             and resp.get("result") == {"tools": EXPECTED_TOOLS})
 
 
-def tombstone_append_ok(before, after, sid):
+def tombstone_append_ok(before, after, sid, *, interval=None):
     """DELETE proof: the pre-DELETE sidecar bytes are preserved
     verbatim and exactly one timestamped tombstone is appended.
     Removing only the creation record (target then 404s as unknown,
@@ -513,7 +522,10 @@ def tombstone_append_ok(before, after, sid):
         return False
     match = re.fullmatch(rb"-" + re.escape(sid.encode())
                          + rb" (0|[1-9][0-9]{0,19})\n", after[len(before):])
-    return match is not None and int(match[1]) < 2**64
+    if match is None:
+        return False
+    timestamp = int(match[1])
+    return timestamp < 2**64 and (interval is None or interval[0] <= timestamp <= interval[1])
 
 
 def ping_usable(srv, sid, version="2025-06-18", rid=9, token="default"):
@@ -1618,6 +1630,12 @@ check("harness tombstone append rejects creation-removal, "
       and not tombstone_append_ok(_pre, _pre, _sid_h)
       and not tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(), _sid_h)
       and not tombstone_append_ok(_pre, _pre + f"-{_sid_h} 01\n".encode(), _sid_h)
+      and tombstone_append_ok(_pre, _pre + f"-{_sid_h} 123\n".encode(), _sid_h,
+                              interval=(123, 124))
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h} 122\n".encode(), _sid_h,
+                                  interval=(123, 124))
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h} 125\n".encode(), _sid_h,
+                                  interval=(123, 124))
       and not tombstone_append_ok(
           _pre, _pre + f"-{_sid_h} 123\n".encode() + b"x", _sid_h)
       and not tombstone_append_ok(
@@ -2942,19 +2960,20 @@ def session_expiry_probe():
         with open(sidecar, "wb") as f:
             f.write(unswept)
         with Server(path, {**auth, expiry_var: str(ttl)}) as srv:
-            os.chmod(directory, 0o500)
-            try:
-                st, h, body = srv.call_h("POST", "/mcp", ping, token=tokens["alice"], headers=headers(1))
-                check("session expiry: lookup staging failure gives 500/-32603, bytes unchanged",
-                      st == 500 and no_issuance_ok(h) and json_media_ok(h)
-                      and jsonrpc_error_ok(decode_json(body), "expiry", -32603)
-                      and db_bytes(sidecar) == unswept)
-                st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
-                check("session expiry: sweep staging failure gives 500, bytes unchanged, no issuance",
-                      rejected_initialize_ok(st, h, body, "expiry", 500, -32603)
-                      and db_bytes(sidecar) == unswept)
-            finally:
-                os.chmod(directory, 0o700)
+            if not skip_permission_checks_as_root("lookup/sweep staging failures", 2):
+                os.chmod(directory, 0o500)
+                try:
+                    st, h, body = srv.call_h("POST", "/mcp", ping, token=tokens["alice"], headers=headers(1))
+                    check("session expiry: lookup staging failure gives 500/-32603, bytes unchanged",
+                          st == 500 and no_issuance_ok(h) and json_media_ok(h)
+                          and jsonrpc_error_ok(decode_json(body), "expiry", -32603)
+                          and db_bytes(sidecar) == unswept)
+                    st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
+                    check("session expiry: sweep staging failure gives 500, bytes unchanged, no issuance",
+                          rejected_initialize_ok(st, h, body, "expiry", 500, -32603)
+                          and db_bytes(sidecar) == unswept)
+                finally:
+                    os.chmod(directory, 0o700)
             st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
             fresh = h.get("mcp-session-id", "")
             swept = db_bytes(sidecar)
@@ -3065,21 +3084,22 @@ def session_expiry_probe():
         # The reader and old append path can still access the regular
         # file, but compaction cannot stage a sibling in a read-only dir.
         # Exercise the failure on the non-root Actions runner.
-        with tempfile.TemporaryDirectory(prefix="mailbox-prune-readonly-") as directory:
-            blocked_path = os.path.join(directory, "mailbox.db")
-            blocked_store = blocked_path + ".sessions"
-            with open(blocked_store, "wb") as f:
-                f.write(over_bound)
-            with Server(blocked_path, auth) as blocked:
-                os.chmod(directory, 0o500)
-                try:
-                    p = ping_usable(blocked, sid(3), "2025-03-26", token=tokens["alice"])
-                    i, ih, ib = blocked.call_h("POST", "/mcp", init, token=tokens["alice"])
-                    check("session prune: staging failure gives 500, preserves old file, no issuance",
-                          p and rejected_initialize_ok(i, ih, ib, "expiry", 500, -32603)
-                          and db_bytes(blocked_store) == over_bound)
-                finally:
-                    os.chmod(directory, 0o700)
+        if not skip_permission_checks_as_root("prune staging failure", 1):
+            with tempfile.TemporaryDirectory(prefix="mailbox-prune-readonly-") as directory:
+                blocked_path = os.path.join(directory, "mailbox.db")
+                blocked_store = blocked_path + ".sessions"
+                with open(blocked_store, "wb") as f:
+                    f.write(over_bound)
+                with Server(blocked_path, auth) as blocked:
+                    os.chmod(directory, 0o500)
+                    try:
+                        p = ping_usable(blocked, sid(3), "2025-03-26", token=tokens["alice"])
+                        i, ih, ib = blocked.call_h("POST", "/mcp", init, token=tokens["alice"])
+                        check("session prune: staging failure gives 500, preserves old file, no issuance",
+                              p and rejected_initialize_ok(i, ih, ib, "expiry", 500, -32603)
+                              and db_bytes(blocked_store) == over_bound)
+                    finally:
+                        os.chmod(directory, 0o700)
 
         st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
         fresh = h.get("mcp-session-id", "")
@@ -3107,6 +3127,148 @@ def session_expiry_probe():
             check(f"session prune: pruned or retained inactive id {n} still 404 after restart with raised TTL",
                   srv.call("POST", "/mcp", ping, token=tokens["alice"], headers=headers(n))[0] == 404
                   and db_bytes(sidecar) == compacted)
+
+
+def session_sync_recovery_probe():
+    # Linux 0300: the server can read a known file, stage, fsync and
+    # rename, but opening the directory for fsync fails. Prove that
+    # publication actually happened; an early staging failure is not coverage.
+    if skip_permission_checks_as_root("published session rewrite recovery", 13):
+        return
+    version = "2025-06-18"
+    now = int(time.time())
+    old = now - 2 * 604800
+    ping = {"jsonrpc": "2.0", "id": "sync", "method": "ping"}
+    init = {**ping, "method": "initialize", "params": {"protocolVersion": version}}
+
+    def sid(n):
+        return f"mb-{n:032x}"
+
+    def seed(n, created, expires):
+        return f"+{sid(n)} {version} - {created} {expires}\n".encode()
+
+    def ask(srv, n, body=ping):
+        return srv.call_h("POST", "/mcp", body, headers={"Mcp-Session-Id": sid(n)})
+
+    def store_error(reply):
+        st, h, body = reply
+        return (st == 500 and no_issuance_ok(h) and json_media_ok(h)
+                and jsonrpc_error_ok(decode_json(body), "sync", -32603))
+
+    expired = seed(1, now - 60, now - 1)
+    live = seed(2, now - 3600, now + 604800)
+    initial = expired + live
+    with tempfile.TemporaryDirectory(prefix="mailbox-expiry-dirsync-") as directory:
+        path = os.path.join(directory, "mailbox.db")
+        sidecar = path + ".sessions"
+        with open(sidecar, "wb") as f:
+            f.write(initial)
+        with Server(path) as srv:
+            os.chmod(directory, 0o300)
+            try:
+                first = ask(srv, 1)
+                published = db_bytes(sidecar)
+                check("session dirsync: first lookup 500 after exactly one expiry tombstone was published",
+                      store_error(first) and tombstone_append_ok(initial, published, sid(1)))
+                check("session dirsync: repeated expiry lookup and initialize-with-id fail closed",
+                      store_error(ask(srv, 1)) and store_error(ask(srv, 1, init))
+                      and db_bytes(sidecar) == published)
+                check("session dirsync: an already-live id still works without parent sync",
+                      ping_usable(srv, sid(2)))
+                srv.restart()
+                check("session dirsync: restart under the same permissions cannot acknowledge expiry",
+                      store_error(ask(srv, 1)) and db_bytes(sidecar) == published)
+            finally:
+                os.chmod(directory, 0o700)
+            check("session dirsync: restored permissions recover expiry 404, unchanged after restart",
+                  ask(srv, 1)[0] == 404 and db_bytes(sidecar) == published)
+            srv.restart()
+            check("session dirsync: no duplicate expiry tombstone after recovery and another restart",
+                  ask(srv, 1)[0] == 404 and tombstone_append_ok(initial, db_bytes(sidecar), sid(1))
+                  and db_bytes(sidecar) == published)
+
+    with tempfile.TemporaryDirectory(prefix="mailbox-sweep-dirsync-") as directory:
+        path = os.path.join(directory, "mailbox.db")
+        sidecar = path + ".sessions"
+        with open(sidecar, "wb") as f:
+            f.write(initial)
+        with Server(path) as srv:
+            os.chmod(directory, 0o300)
+            try:
+                first = srv.call_h("POST", "/mcp", init)
+                published = db_bytes(sidecar)
+                match = re.fullmatch(re.escape(initial + f"-{sid(1)} ".encode())
+                                     + rb"([0-9]+)\n\+mb-[0-9a-f]{32} 2025-06-18 - \1 ([0-9]+)\n",
+                                     published)
+                check("session dirsync: failed sweep publishes one expiry tombstone but issues no id",
+                      store_error(first) and match is not None
+                      and int(match[2]) - int(match[1]) == 604800)
+                check("session dirsync: failed sweep cannot be acknowledged by lookup or retry",
+                      store_error(ask(srv, 1)) and store_error(srv.call_h("POST", "/mcp", init))
+                      and db_bytes(sidecar) == published)
+            finally:
+                os.chmod(directory, 0o700)
+            srv.restart()
+            check("session dirsync: after sweep recovery and restart, one tombstone still gives 404",
+                  ask(srv, 1)[0] == 404 and match is not None and db_bytes(sidecar) == published)
+
+    with tempfile.TemporaryDirectory(prefix="mailbox-prune-dirsync-") as directory:
+        path = os.path.join(directory, "mailbox.db")
+        sidecar = path + ".sessions"
+        recently_deleted = seed(3, now - 60, now - 1) + f"-{sid(3)} {now}\n".encode()
+        prunable = b"".join(seed(n, old, old + 60) + f"-{sid(n)} {old + 60}\n".encode()
+                            for n in range(10, 270))
+        # This 5-field id is expired but not yet marked. In an above-bound
+        # rewrite it is dropped alongside the old pairs. The recent pair stays.
+        with open(sidecar, "wb") as f:
+            f.write(initial + prunable + recently_deleted)
+        with Server(path) as srv:
+            os.chmod(directory, 0o300)
+            try:
+                first = srv.call_h("POST", "/mcp", init)
+                published = db_bytes(sidecar)
+                match = re.fullmatch(re.escape(live + recently_deleted)
+                                     + rb"\+(mb-[0-9a-f]{32}) 2025-06-18 - ([0-9]+) ([0-9]+)\n",
+                                     published)
+                check("session dirsync: failed initialize publishes compacted bytes but returns no id",
+                      store_error(first) and match is not None
+                      and int(match[3]) - int(match[2]) == 604800)
+                check("session dirsync: unknown pruned and retained terminated ids both fail closed",
+                      all(store_error(ask(srv, n)) for n in (1, 3, 10))
+                      and db_bytes(sidecar) == published)
+                srv.restart()
+                check("session dirsync: append-only initialize retry is refused after restart",
+                      store_error(srv.call_h("POST", "/mcp", init)) and store_error(ask(srv, 1))
+                      and db_bytes(sidecar) == published)
+            finally:
+                os.chmod(directory, 0o700)
+            st, h, body = srv.call_h("POST", "/mcp", init)
+            fresh = h.get("mcp-session-id", "")
+            after = db_bytes(sidecar)
+            check("session dirsync: recovered issuance works and pruned/terminated ids stay 404",
+                  initialize_reply_ok(st, h, body, "sync", version,
+                                      {sid(1), sid(2), sid(3), match[1].decode()} if match else set())
+                  and ping_usable(srv, fresh) and after.startswith(published)
+                  and len(after[len(published):].splitlines()) == 1
+                  and all(ask(srv, n)[0] == 404 for n in (1, 3, 10)))
+
+
+def session_delete_receipt_probe():
+    now = int(time.time())
+    sid = "mb-" + "0" * 31 + "a"
+    original = f"+{sid} 2025-06-18 - {now - 86400} {now + 86400}\n".encode()
+    path = with_data("")
+    sidecar = path + ".sessions"
+    with open(sidecar, "wb") as f:
+        f.write(original)
+    with Server(path) as srv:
+        usable = ping_usable(srv, sid)
+        before = int(time.time())
+        st, _, body = srv.call_h("DELETE", "/mcp", headers={"Mcp-Session-Id": sid})
+        after = int(time.time())
+        check("session DELETE: aged live session appends one tombstone timestamped at deletion",
+              usable and st == 204 and body == ""
+              and tombstone_append_ok(original, db_bytes(sidecar), sid, interval=(before, after)))
 
 
 def session_ttl_startup_probe():
@@ -3138,6 +3300,8 @@ def session_ttl_startup_probe():
 principal_startup_probe()
 principal_policy_probe()
 session_expiry_probe()
+session_sync_recovery_probe()
+session_delete_receipt_probe()
 session_ttl_startup_probe()
 
 _temp_snapshot = list(_TEMP_FILES) + [p + suffix
@@ -3152,9 +3316,11 @@ check("temp fixtures cleaned up (data, .sessions, dirs)",
       not any(os.path.exists(p) for p in _temp_snapshot),
       str([p for p in _temp_snapshot if os.path.exists(p)]))
 
-if CHECKS[0] != EXPECTED_CHECKS:
+root_skips = sum(ROOT_PERMISSION_SKIPS)
+if CHECKS[0] + root_skips != EXPECTED_CHECKS:
     FAILURES.append(
-        f"assertion floor: {CHECKS[0]} != {EXPECTED_CHECKS} checks")
-print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
-      else f"ALL PASS ({CHECKS[0]} checks)")
+        f"assertion floor: {CHECKS[0]} executed + {root_skips} root skips != {EXPECTED_CHECKS}")
+summary = (f"PASS WITH SKIPS ({CHECKS[0]} checks, {root_skips} skipped as root)"
+           if root_skips else f"ALL PASS ({CHECKS[0]} checks)")
+print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES else summary)
 sys.exit(1 if FAILURES else 0)

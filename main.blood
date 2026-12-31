@@ -1332,13 +1332,24 @@ priv fn session_expired(entry: SessionEntry, now: u64, ttl: u64) -> bool {
 // 0 unknown, 1 live, 2 unavailable/corrupt, 3 expired or terminated.
 // Expiry precedes access checks, but cannot hide corruption elsewhere.
 fn session_lookup(id: str, now_arg: Option<u64>, ttl: u64) -> (u64, str, str)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
 {
     let now = now_arg ?? return (2, "", "")
     let path = sessions_path()
     let history = read_session_history(path, now, false) ?? return (2, "", "")
-    let entry = history.entries.get_view_str(id) ?? return (0, "", "")
+    let entry = history.entries.get_view_str(id) ?? {
+        // A missing id in a non-empty history may have been pruned
+        // by a rename whose parent sync failed. Re-establish the barrier
+        // even after restart. A rewrite always publishes non-empty text.
+        if history.text.len() > 0 && !sync_session_parent(path) {
+            return (2, "", "")
+        }
+        return (0, "", "")
+    }
     if entry.terminated {
+        if !sync_session_parent(path) {
+            return (2, "", "")
+        }
         return (3, "", "")
     }
     if session_expired(entry, now, ttl) {
@@ -1347,7 +1358,7 @@ fn session_lookup(id: str, now_arg: Option<u64>, ttl: u64) -> (u64, str, str)
         let separator = session_record_separator(text)
         text.push(separator)
         text.push("-${id} ${std.text.show(now)}\n")
-        if !write_compacted_sessions(path, text) {
+        if !rewrite_sessions(path, text) {
             return (2, "", "")
         }
         return (3, "", "")
@@ -1367,7 +1378,7 @@ fn session_prunable(entry: SessionEntry, now: u64, ttl: u64) -> bool {
 }
 
 priv fn write_session_issuance(path: str, history: SessionHistory, now: u64, ttl: u64, record: str) -> bool
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, std.sys.Stdio }
 {
     let prune = history.spans.len() > SESSION_PRUNE_RECORDS
     let kept = ""
@@ -1384,6 +1395,12 @@ priv fn write_session_issuance(path: str, history: SessionHistory, now: u64, ttl
         }
     }
     if start == 0 && tombstones.len() == 0 {
+        // A prior rewrite can have published these bytes despite an
+        // error, so even an append-only retry must recover the parent
+        // barrier before issuing against an existing history.
+        if history.text.len() > 0 && !sync_session_parent(path) {
+            return false
+        }
         return append_session_record(path, history.text, record)
     }
     kept.push(history.text[start..history.text.len()].clone())
@@ -1397,10 +1414,16 @@ priv fn write_session_issuance(path: str, history: SessionHistory, now: u64, ttl
     kept.push(record)
     kept.push("\n")
     // Retained bytes, expiry decisions, and issuance land together.
-    write_compacted_sessions(path, kept)
+    rewrite_sessions(path, kept)
 }
 
-fn write_compacted_sessions(path: str, text: str) -> bool needs { std.sys.Fs } {
+priv fn sync_session_parent(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.OsPath.from_str(path)
+    let parent = target.parent() ?? return false
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(parent))?; true } catch { _ => false }
+}
+
+fn rewrite_sessions(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     // The same staged write + file/parent sync as Fs.write_durable,
     // but with mode 0600: its fixed 0644 could widen sidecar access.
     let staged = try { std.sys.AtomicFile.create(path, 384)? } catch { _ => return false }
@@ -1409,7 +1432,14 @@ fn write_compacted_sessions(path: str, text: str) -> bool needs { std.sys.Fs } {
         std.sys.AtomicFile.abort(move staged)
         return false
     }
-    try { std.sys.AtomicFile.commit_durable(move staged, .Stable)?; true } catch { _ => false }
+    try { std.sys.AtomicFile.commit_durable_staged(move staged, .Stable)?; true } catch {
+        e => {
+            if e.is_published() {
+                std.sys.Stdio.eprintln("mailbox-blood: session rewrite published but parent sync failed; refusing to acknowledge")
+            }
+            false
+        },
+    }
 }
 
 priv fn session_record_separator(existing: str) -> str {
@@ -1446,7 +1476,7 @@ fn new_session_id() -> Option<str> needs { std.sys.Random } {
 }
 
 fn session_create(version: str, owner: str, now: u64, ttl: u64) -> Option<str>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
 {
     if ttl > std.u64.MAX - now {
         return .None
@@ -2115,7 +2145,7 @@ fn post_accept_ct_refusal(req: http.Request, cors: str)
 // assumed 2025-03-26 per spec and allowed.
 fn request_gate(req: http.Request, owner: str, is_initialize: bool, kind: u64, cors: str,
     now: Option<u64>, ttl: u64) -> Option<http.Response>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
 {
     let origin_h = header_values(req, "Origin")
     let origin = single_header(origin_h)
@@ -2296,7 +2326,7 @@ fn query_recipient(req: http.Request) -> (bool, bool, str) {
 }
 
 layer Exchange.Mb(move config: AuthConfig, session_ttl: u64): http.Exchange
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.SseHub }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, http.SseHub }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", 0)?

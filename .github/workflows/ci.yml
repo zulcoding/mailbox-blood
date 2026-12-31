@@ -67,8 +67,10 @@ jobs:
       - name: Regression (storage, protocol, principal authorization and SSE isolation)
         run: |
           set -o pipefail
+          # Directory-permission fault fixtures must run, never skip, in CI.
+          test "$(id -u)" -ne 0
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          python3 secret_scan.py --require-line /tmp/regression.out "RESULT ALL PASS (332 checks)"
+          python3 secret_scan.py --require-line /tmp/regression.out "RESULT ALL PASS (346 checks)"
       - name: MCP compat probe (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail
