@@ -506,13 +506,17 @@ def tools_list_ok(resp, rid=1):
 
 def tombstone_append_ok(before, after, sid):
     """DELETE proof: the pre-DELETE sidecar bytes are preserved
-    verbatim and exactly the ``-<sid>`` tombstone line is
-    appended. Removing only the creation record (target then
-    404s as unknown, sibling unaffected) fails this."""
-    return after == before + f"-{sid}\n".encode()
+    verbatim and exactly one timestamped tombstone is appended.
+    Removing only the creation record (target then 404s as unknown,
+    sibling unaffected) fails this."""
+    if not before.endswith(b"\n") or not after.startswith(before):
+        return False
+    match = re.fullmatch(rb"-" + re.escape(sid.encode())
+                         + rb" (0|[1-9][0-9]{0,19})\n", after[len(before):])
+    return match is not None and int(match[1]) < 2**64
 
 
-def ping_usable(srv, sid, version="2025-06-18", rid=9):
+def ping_usable(srv, sid, version="2025-06-18", rid=9, token="default"):
     """Returned id actually works: ping under it with the
     negotiated version, exact {} result, JSON media. Unissued/
     recycled ids (404) and version mismatches (400) fail."""
@@ -521,7 +525,7 @@ def ping_usable(srv, sid, version="2025-06-18", rid=9):
     try:
         status, headers, data = srv.call_h(
             "POST", "/mcp",
-            {"jsonrpc": "2.0", "id": rid, "method": "ping"},
+            {"jsonrpc": "2.0", "id": rid, "method": "ping"}, token=token,
             headers={"Mcp-Session-Id": sid,
                      "MCP-Protocol-Version": version})
     except OSError:
@@ -714,6 +718,7 @@ class Server:
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
             env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
+            env.pop("MAILBOX_BLOOD_SESSION_TTL_SECS", None)
             if self.import_path:
                 env["MAILBOX_BLOOD_IMPORT_JSONL"] = self.import_path
             env.update(MAILBOX_BLOOD_TOKEN=self.token,
@@ -1370,7 +1375,7 @@ status, _ = srv.call("DELETE", "/mcp", headers={
 with open(path + ".sessions", "rb") as f:
     history12_before = f.read()
 # Tombstone proof: pre-DELETE bytes preserved + exactly
-# "-<psid>" appended; creation-removal-only DELETE fails here
+# "-<psid> <timestamp>" appended; creation-removal-only DELETE fails here
 # even though the target would still 404 as unknown.
 check("pr2 DELETE after restart 204 + tombstone appended to "
       "preserved pre-DELETE bytes",
@@ -1608,14 +1613,15 @@ _pre = b"+mb-" + b"a" * 32 + b" 2025-06-18\n"
 _sid_h = "mb-" + "a" * 32
 check("harness tombstone append rejects creation-removal, "
       "missing/extra bytes",
-      tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(),
-                          _sid_h)
+      tombstone_append_ok(_pre, _pre + f"-{_sid_h} 123\n".encode(), _sid_h)
       and not tombstone_append_ok(_pre, b"", _sid_h)
       and not tombstone_append_ok(_pre, _pre, _sid_h)
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(), _sid_h)
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h} 01\n".encode(), _sid_h)
       and not tombstone_append_ok(
-          _pre, _pre + f"-{_sid_h}\n".encode() + b"x", _sid_h)
+          _pre, _pre + f"-{_sid_h} 123\n".encode() + b"x", _sid_h)
       and not tombstone_append_ok(
-          _pre, _pre + b"-mb-" + b"b" * 32 + b"\n", _sid_h))
+          _pre, _pre + b"-mb-" + b"b" * 32 + b" 123\n", _sid_h))
 
 # Exception inside a Server lifetime: child killed, files removed.
 orphan_path = cleanup_fixture()
@@ -1676,7 +1682,10 @@ with Server(path) as srv:
     with open(sessions, "rb") as f:
         terminated = f.read()
     with open(sessions, "wb") as f:
-        f.write(terminated[:-6] + b"\n")  # truncate tombstone 5 chars
+        full = f"-{tsid} ".encode()
+        short = terminated.replace(b"\n" + full, f"\n-{tsid[:-5]} ".encode(), 1)
+        assert short != terminated
+        f.write(short)  # truncate the id, not the v2 timestamp
     status, data = ping14(tsid)
     check("pr2-r4 truncated tombstone ping 500/-32603, id preserved "
           "(not resurrected)",
@@ -2528,6 +2537,7 @@ def principal_startup_probe():
             env = dict(without_auth_env(), MAILBOX_BLOOD_DATA=data,
                        MAILBOX_BLOOD_PORT=str(free_port()),
                        MAILBOX_BLOOD_IMPORT_JSONL="")
+            env.pop("MAILBOX_BLOOD_SESSION_TTL_SECS", None)
             env.update(auth)
             started = []
             try:

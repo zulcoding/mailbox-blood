@@ -430,10 +430,20 @@ def tools_list_ok(resp, rid=1):
 
 def tombstone_append_ok(before, after, sid):
     """DELETE proof: the pre-DELETE sidecar bytes are preserved
-    verbatim and exactly the ``-<sid>`` tombstone line is
-    appended. Removing only the creation record (target then
-    404s as unknown, sibling unaffected) fails this."""
-    return after == before + f"-{sid}\n".encode()
+    verbatim and exactly one timestamped tombstone is appended.
+    Removing only the creation record (target then 404s as unknown,
+    sibling unaffected) fails this."""
+    if not before.endswith(b"\n") or not after.startswith(before):
+        return False
+    match = re.fullmatch(rb"-" + re.escape(sid.encode())
+                         + rb" (0|[1-9][0-9]{0,19})\n", after[len(before):])
+    return match is not None and int(match[1]) < 2**64
+
+
+def creation_record_ok(line, sid, version, owner):
+    prefix = re.escape(f"+{sid} {version} {owner}")
+    match = re.fullmatch(prefix + r" (0|[1-9][0-9]{0,19})", line)
+    return match is not None and int(match[1]) < 2**64
 
 
 def message_record_ok(record, sender, recipient, subject, body):
@@ -1528,6 +1538,7 @@ class Spawned:
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
             env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
+            env.pop("MAILBOX_BLOOD_SESSION_TTL_SECS", None)
             if self.principal is None:
                 env["MAILBOX_BLOOD_TOKEN"] = self.token
             env.update(MAILBOX_BLOOD_DATA=self.data,
@@ -1630,8 +1641,9 @@ class Spawned:
         # negotiated version exactly: a first-token-only match
         # passed a record rewritten to another version, whose
         # session then 400s under the advertised version.
-        owner = "" if self.principal is None else f" {self.principal}"
-        if f"+{sid} 2025-06-18{owner}" not in recorded:
+        owner = "-" if self.principal is None else self.principal
+        if sum(creation_record_ok(line, sid, "2025-06-18", owner)
+               for line in recorded) != 1:
             raise _ProtocolSpawn(
                 "port answered by an unrelated instance "
                 "(session/version/owner not in own .sessions file)")
@@ -2160,7 +2172,10 @@ def store_failure_probe(binary):
             terminated = f.read()
         assert terminated.endswith(b"\n")
         with open(sessions, "wb") as f:
-            f.write(terminated[:-2] + b"\n")  # drop last id char
+            short = terminated.replace(f"\n-{sid} ".encode(),
+                                       f"\n-{sid[:-1]} ".encode(), 1)
+            assert short != terminated
+            f.write(short)  # drop last id char, keep v2 timestamp
         status, h, resp = cli.rpc(
             "ping", headers=session_headers(sid), rid="ping-23")
         check("[store] truncated tombstone ping 500/-32603, "
@@ -2262,14 +2277,16 @@ def principal_session_probe(binary):
     with tempfile.TemporaryDirectory(prefix="mailbox-principal-compat-") as tmp:
         data = os.path.join(tmp, "mailbox.db")
         sidecar = data + ".sessions"
-        # Seed via a real legacy initialize rather than a hand-written
-        # record: this is an upgrade across the deployed storage format.
+        # Seed a real legacy-mode initialize (v2 unowned record).
+        # Regression separately seeds the old timestamp-less formats.
         old = Spawned(binary, data=data)
         old.stop(cleanup=False)
         old_sid, = old.issued_ids
         legacy_record = db_bytes(sidecar)
-        check("[principals] legacy session creation has no owner",
-              legacy_record == f"+{old_sid} 2025-06-18\n".encode())
+        old_line = legacy_record.decode("utf-8")
+        check("[principals] legacy-mode session creation has no owner",
+              old_line.endswith("\n")
+              and creation_record_ok(old_line[:-1], old_sid, "2025-06-18", "-"))
 
         tokens = {name: "dummy-" + secrets.token_hex(16) for name in PRINCIPAL_TOKENS}
         policy_file = os.path.join(tmp, "policy.json")
@@ -2346,11 +2363,12 @@ def principal_session_probe(binary):
                   and session_usable(carol, carol_sid), str(status))
             carol_h = session_headers(carol_sid)
             sessions = db_bytes(sidecar)
+            lines = sessions.decode("utf-8").split("\n")
             check("[principals] creation stores version and authenticated owner exactly",
-                  sessions == (f"+{old_sid} 2025-06-18\n"
-                               f"+{bob_sid} 2025-06-18 bob\n"
-                               f"+{carol_sid} 2025-06-18 carol\n").encode(),
-                  repr(sessions))
+                  len(lines) == 4 and lines[0] + "\n" == old_line
+                  and creation_record_ok(lines[1], bob_sid, "2025-06-18", "bob")
+                  and creation_record_ok(lines[2], carol_sid, "2025-06-18", "carol")
+                  and lines[3] == "", repr(sessions))
 
             for label, borrowed in (("bob's delegated inbox owner", bob_h),
                                     ("unowned legacy session", session_headers(old_sid))):
@@ -2886,14 +2904,14 @@ def harness_probe():
     _sid_h = "mb-" + "a" * 32
     check("[harness] tombstone append rejects creation-removal, "
           "missing/extra bytes",
-          tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(),
-                              _sid_h)
+          tombstone_append_ok(_pre, _pre + f"-{_sid_h} 123\n".encode(), _sid_h)
           and not tombstone_append_ok(_pre, b"", _sid_h)
           and not tombstone_append_ok(_pre, _pre, _sid_h)
+          and not tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(), _sid_h)
           and not tombstone_append_ok(
-              _pre, _pre + f"-{_sid_h}\n".encode() + b"x", _sid_h)
+              _pre, _pre + f"-{_sid_h} 123\n".encode() + b"x", _sid_h)
           and not tombstone_append_ok(
-              _pre, _pre + b"-mb-" + b"b" * 32 + b"\n", _sid_h))
+              _pre, _pre + b"-mb-" + b"b" * 32 + b" 123\n", _sid_h))
     # Envelope mutations: result+error together, success envelope
     # where an error is required, float id, wrong media, and a
     # success initialize missing capabilities/serverInfo must

@@ -1271,7 +1271,7 @@ fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<Sess
             if n > 2 && !(n == 4 && owner == "-") && !valid_principal_id(owner) {
                 return .None
             }
-            let created = if n == 4 { .Some(session_timestamp(parts[3].clone(), now) ?? return .None) } else { .None }
+            let created: Option<u64> = if n == 4 { .Some(session_timestamp(parts[3].clone(), now) ?? return .None) } else { .None }
             entries.insert(id.clone(), SessionEntry {
                 version: parts[1].clone(), owner: if owner == "-" { "" } else { owner },
                 created: created, terminated: false, ended: .None,
@@ -1284,7 +1284,7 @@ fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<Sess
             if prior.terminated {
                 return .None
             }
-            let ended = if parts.len() == 2 { .Some(session_timestamp(parts[1].clone(), now) ?? return .None) } else { .None }
+            let ended: Option<u64> = if parts.len() == 2 { .Some(session_timestamp(parts[1].clone(), now) ?? return .None) } else { .None }
             if prior.created is .Some(created) {
                 if ended is .Some(ts) {
                     if ts < created && created - ts > SESSION_CLOCK_SKEW_SECS {
@@ -2298,7 +2298,7 @@ layer Exchange.Mb(move config: AuthConfig, session_ttl: u64): http.Exchange
                         // response. If it cannot be recorded, fail
                         // closed with 500 instead of a session the
                         // next request would 404 on.
-                        let issued = if now is .Some(ts) { session_create(version.clone(), access.id, ts, session_ttl) } else { .None }
+                        let issued: Option<str> = if now is .Some(ts) { session_create(version.clone(), access.id, ts, session_ttl) } else { .None }
                         let sid = issued ?? return http.Outcome.Reply(json_response_h(500, rpc_error(request_id_raw(req.body_bytes()), -32603, "session store unavailable"), cors))
                         let h = cors.clone()
                         h.push("Mcp-Session-Id: ")
