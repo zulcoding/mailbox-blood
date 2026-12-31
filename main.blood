@@ -1138,14 +1138,15 @@ fn store_error_body(body: [u8]) -> Option<str> {
     store_error_one(cur)
 }
 
-// ---------- sessions (file-backed, like storage) ----------
-// Records: "+<id> <version> <owner>" on initialize (legacy records
-// omit owner), and "-<id>" on DELETE. The whole history is
-// lifecycle-validated on every lookup (see session_lookup): ids
-// are issued once and terminated at most once, never reused. The
-// handler is serialized, so no locking is needed today. Sessions
-// survive restart (a client may keep using its id); the file grows
-// unboundedly in this spike (no expiry/pruning yet, see COMPAT.md).
+// ---------- sessions (one serialized server per sidecar) ----------
+// V2: "+<id> <version> <owner-or-> <created> <expires>" and
+// "-<id> <ended>" (unix seconds). Older creations can omit the
+// deadline (derive from current TTL) or all timing (never expire).
+// Validate the entire lifecycle before lookup, append or compaction.
+
+priv const SESSION_PRUNE_RECORDS: u64 = 512
+priv const SESSION_CLOCK_SKEW_SECS: u64 = 300
+priv const SESSION_MAX_TTL_SECS: u64 = 31536000
 
 fn sessions_path() -> str needs { std.sys.Env } {
     let p = data_path()
@@ -1153,12 +1154,38 @@ fn sessions_path() -> str needs { std.sys.Env } {
     p
 }
 
-// Persisted ids must match the generated format exactly
-// ("mb-" + 32 lowercase hex, see new_session_id). A shortened /
-// truncated / otherwise malformed id in a creation record or
-// tombstone is corruption (500/-32603), never a different session:
-// without this, truncating a tombstone resurrects the terminated
-// session and truncating a creation record fakes an unknown id.
+fn session_decimal(raw: str) -> Option<u64> {
+    // Canonical ASCII decimal, including "0", but no leading zeros.
+    if raw.len() == 0 || raw.len() > 20 || (raw.len() > 1 && raw.byte(0) == 48) {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    try { .Some(std.text.parse_u64(raw)?) } catch { _ => .None }
+}
+
+fn load_session_ttl() -> Option<u64> needs { std.sys.Env } {
+    let setting = try { std.sys.Env.var_strict("MAILBOX_BLOOD_SESSION_TTL_SECS")? } catch { _ => return .None }
+    let raw = setting ?? return .Some(604800)
+    let ttl = session_decimal(raw) ?? return .None
+    if ttl == 0 || ttl > SESSION_MAX_TTL_SECS { .None } else { .Some(ttl) }
+}
+
+fn session_now() -> Option<u64> needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { .None } else { .Some(ns.to_u64() / 1000000000) }
+}
+
+fn session_aged(ts: Option<u64>, now: u64, ttl: u64) -> bool {
+    let then = ts ?? return false
+    now >= then && now - then >= ttl
+}
+
+// A malformed persisted id is corruption, not a different session.
 fn valid_session_id(id: str) -> bool {
     if id.len() != 35 || !id.starts_with("mb-") {
         return false
@@ -1174,103 +1201,267 @@ fn valid_session_id(id: str) -> bool {
     true
 }
 
-// Lookup over the WHOLE persisted history: state 0 = never issued,
-// 1 = live (with version and owner), 2 = store unavailable/corrupt,
-// 3 = terminated. Empty owner means a legacy session and cannot
-// match any configured principal. Corruption (2) covers I/O failure,
-// bad record syntax, and lifecycle-inconsistent histories a
-// restored/tampered file could contain: duplicate creation (any
-// version, conflicting or not), creation after termination,
-// termination with no prior creation, duplicate termination.
-// Last-record-wins would resurrect terminated sessions or accept
-// conflicting versions from such a history, so it fails closed
-// before any lookup result or append. Callers must not collapse
-// (2) into (0)/(3): reporting a storage failure as 404 tells the
-// client to discard a possibly-live session and re-initialize
-// futilely; it is a 500/-32603 instead. (3) exists so issuance
-// never reuses a terminated id (which would itself append an
-// inconsistent creation-after-termination record).
-fn session_lookup(id: str) -> (u64, str, str) needs { std.sys.Fs, std.sys.Env } {
-    let present = try { std.sys.Fs.exists(sessions_path())? } catch { _ => return (2, "", "") }
-    if !present {
-        return (0, "", "")
+priv struct SessionEntry {
+    version: str,
+    owner: str,
+    created: Option<u64>,
+    expires: Option<u64>,
+    terminated: bool,
+    ended: Option<u64>,
+}
+
+priv struct SessionSpan {
+    id: str,
+    start: u64,
+    stop: u64,
+}
+
+priv struct SessionHistory {
+    entries: std.SecureMap<str, SessionEntry>,
+    text: str,
+    spans: Vec<SessionSpan>,
+}
+
+fn read_session_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    // Do not follow a symlink and then atomically replace the link (or
+    // block reading a special file). The sidecar must be a regular file.
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        e => return if e.kind is .NotFound { .Some("") } else { .None },
     }
-    let text = try { std.sys.Fs.read_text(sessions_path())? } catch { _ => return (2, "", "") }
-    // Keyed lifecycle index (id -> 1 live / 3 terminated): the
-    // whole history is still validated on every lookup, but each
-    // record is one hash-map probe, so validation is near-linear
-    // in history size instead of quadratic vector scans cloning
-    // growing id lists per record (R6: 8,000 terminated sessions
-    // stalled every request, healthz included, for ~8.7 s).
-    let states = std.Map.new<str, u64>()
-    let found = ""
-    let owner = ""
-    let live = false
-    for raw_line in text.lines() {
-        let line = raw_line.clone()
-        if line.len() == 0 {
+    if !(stat.kind is .File) {
+        return .None
+    }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<SessionHistory>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let text = read_session_text(path) ?? return .None
+    let entries = try { std.SecureMap.new<str, SessionEntry>()? } catch { _ => return .None }
+    let spans: Vec<SessionSpan> = []
+    let future_creations: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let nl = std.text.find_byte_in(text, start, text.len(), 10)
+        at = if nl < text.len() { nl + 1 } else { nl }
+        // Match the previous .lines() parser (CRLF, no final LF and
+        // blank lines accepted), but retain the original byte spans.
+        let end = if nl > start && text.byte(nl - 1) == 13 { nl - 1 } else { nl }
+        if start == end {
             continue
         }
-        if line.starts_with("+") {
-            let parts = line[1..line.len()].clone().split(" ")
-            if (parts.len() != 2 && parts.len() != 3) || !valid_session_id(parts[0].clone())
-                || !supported_version(parts[1].clone())
-                || (parts.len() == 3 && !valid_principal_id(parts[2].clone()))
-            {
-                return (2, "", "")
+        let kind = text.byte(start)
+        if kind != 43 && kind != 45 {
+            return .None
+        }
+        let parts = text[start + 1..end].clone().split(" ")
+        let id = parts[0].clone()
+        if !valid_session_id(id) {
+            return .None
+        }
+        if kind == 43 {
+            let n = parts.len()
+            if n < 2 || n > 5 || !supported_version(parts[1].clone()) || entries.contains_str(id) {
+                return .None
             }
-            if states.contains(parts[0].clone()) {
-                return (2, "", "")
+            let owner = if n > 2 { parts[2].clone() } else { "" }
+            if n > 2 && !(n >= 4 && owner == "-") && !valid_principal_id(owner) {
+                return .None
             }
-            states.insert(parts[0].clone(), 1)
-            if parts[0] == id {
-                found = parts[1].clone()
-                owner = if parts.len() == 3 { parts[2].clone() } else { "" }
-                live = true
+            let created: Option<u64> = if n >= 4 { .Some(session_decimal(parts[3].clone()) ?? return .None) } else { .None }
+            let expires: Option<u64> = if n == 5 {
+                let start_ts = created ?? return .None
+                let deadline = session_decimal(parts[4].clone()) ?? return .None
+                if deadline <= start_ts || deadline - start_ts > SESSION_MAX_TTL_SECS {
+                    return .None
+                }
+                .Some(deadline)
+            } else { .None }
+            if created is .Some(ts) {
+                if ts > now && ts - now > SESSION_CLOCK_SKEW_SECS {
+                    future_creations.push(id.clone())
+                }
             }
-        } else if line.starts_with("-") {
-            let dead = line[1..line.len()].clone()
-            if !valid_session_id(dead.clone()) {
-                return (2, "", "")
-            }
-            if (states.lookup(dead.clone()) ?? 0) != 1 {
-                return (2, "", "")
-            }
-            states.insert(dead.clone(), 3)
-            if dead == id {
-                live = false
-            }
+            entries.insert(id.clone(), SessionEntry {
+                version: parts[1].clone(), owner: if owner == "-" { "" } else { owner },
+                created: created, expires: expires, terminated: false, ended: .None,
+            })
         } else {
-            return (2, "", "")
+            if parts.len() > 2 {
+                return .None
+            }
+            let prior = entries.get_view_str(id) ?? return .None
+            if prior.terminated {
+                return .None
+            }
+            let ended: Option<u64> = if parts.len() == 2 { .Some(session_decimal(parts[1].clone()) ?? return .None) } else { .None }
+            if prior.created is .Some(created) {
+                if ended is .Some(ts) {
+                    if ts < created && created - ts > SESSION_CLOCK_SKEW_SECS {
+                        return .None
+                    }
+                }
+            }
+            let dead = SessionEntry {
+                version: "", owner: "", created: prior.created, expires: prior.expires,
+                terminated: true, ended: ended,
+            }
+            entries.insert(id.clone(), move dead)
+        }
+        if collect_spans {
+            spans.push(SessionSpan { id: id, start: start, stop: at })
         }
     }
-    if live {
-        (1, found, owner)
-    } else if (states.lookup(id) ?? 0) == 3 {
-        (3, "", "")
+    // A decided lifecycle is not invalidated by clock rollback. Only
+    // creations still without a tombstone must pass the wall-skew check.
+    for id in future_creations {
+        let entry = entries.get_view_str(id) ?? return .None
+        if !entry.terminated {
+            return .None
+        }
+    }
+    .Some(SessionHistory { entries: entries, text: text, spans: spans })
+}
+
+priv fn session_expired(entry: SessionEntry, now: u64, ttl: u64) -> bool {
+    if entry.expires is .Some(deadline) { now >= deadline } else { session_aged(entry.created, now, ttl) }
+}
+
+// 0 unknown, 1 live, 2 unavailable/corrupt, 3 expired or terminated.
+// Expiry precedes access checks, but cannot hide corruption elsewhere.
+fn session_lookup(id: str, now_arg: Option<u64>, ttl: u64) -> (u64, str, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
+{
+    let now = now_arg ?? return (2, "", "")
+    let path = sessions_path()
+    let history = read_session_history(path, now, false) ?? return (2, "", "")
+    let entry = history.entries.get_view_str(id) ?? {
+        // A missing id in a non-empty history may have been pruned
+        // by a rename whose parent sync failed. Re-establish the barrier
+        // even after restart. A rewrite always publishes non-empty text.
+        if history.text.len() > 0 && !sync_session_parent(path) {
+            return (2, "", "")
+        }
+        return (0, "", "")
+    }
+    if entry.terminated {
+        if !sync_session_parent(path) {
+            return (2, "", "")
+        }
+        return (3, "", "")
+    }
+    if session_expired(entry, now, ttl) {
+        // Never report expiry until the decision is durably recorded.
+        let text = history.text.clone()
+        let separator = session_record_separator(text)
+        text.push(separator)
+        text.push("-${id} ${std.text.show(now)}\n")
+        if !rewrite_sessions(path, text) {
+            return (2, "", "")
+        }
+        return (3, "", "")
+    }
+    (1, entry.version.clone(), entry.owner.clone())
+}
+
+fn session_prunable(entry: SessionEntry, now: u64, ttl: u64) -> bool {
+    let old_create = session_expired(entry, now, ttl)
+    if entry.terminated {
+        // A new tombstone must age a full TTL even if the creation is
+        // already expired; a legacy tombstone gives no retention date.
+        session_aged(entry.ended, now, ttl) && (entry.created is .None || old_create)
     } else {
-        (0, "", "")
+        old_create
     }
 }
 
-fn session_append(record: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let present = try { std.sys.Fs.exists(sessions_path())? } catch { _ => return false }
-    let prefix = ""
-    if present {
-        let existing = try { std.sys.Fs.read_text(sessions_path())? } catch { _ => return false }
-        if existing.len() > 0 && !existing.ends_with("\n") {
-            prefix = "\n"
+priv fn write_session_issuance(path: str, history: SessionHistory, now: u64, ttl: u64, record: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let prune = history.spans.len() > SESSION_PRUNE_RECORDS
+    let kept = ""
+    let tombstones = ""
+    let start: u64 = 0
+    for span in history.spans {
+        let entry = history.entries.get_view_str(span.id) ?? return false
+        if prune && session_prunable(entry, now, ttl) {
+            kept.push(history.text[start..span.start].clone())
+            start = span.stop
+        } else if !entry.terminated && session_expired(entry, now, ttl) {
+            // One span per unterminated id. A pruned id needs no tombstone.
+            tombstones.push("-${span.id} ${std.text.show(now)}\n")
         }
     }
+    if start == 0 && tombstones.len() == 0 {
+        // A prior rewrite can have published these bytes despite an
+        // error, so even an append-only retry must recover the parent
+        // barrier before issuing against an existing history.
+        if history.text.len() > 0 && !sync_session_parent(path) {
+            return false
+        }
+        return append_session_record(path, history.text, record)
+    }
+    kept.push(history.text[start..history.text.len()].clone())
+    if tombstones.len() > 0 {
+        let separator = session_record_separator(kept)
+        kept.push(separator)
+        kept.push(tombstones)
+    }
+    let separator = session_record_separator(kept)
+    kept.push(separator)
+    kept.push(record)
+    kept.push("\n")
+    // Retained bytes, expiry decisions, and issuance land together.
+    rewrite_sessions(path, kept)
+}
+
+priv fn sync_session_parent(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.OsPath.from_str(path)
+    let parent = target.parent() ?? return false
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(parent))?; true } catch { _ => false }
+}
+
+fn rewrite_sessions(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    // The same staged write + file/parent sync as Fs.write_durable,
+    // but with mode 0600: its fixed 0644 could widen sidecar access.
+    let staged = try { std.sys.AtomicFile.create(path, 384)? } catch { _ => return false }
+    let written = try { std.sys.AtomicFile.write_all(staged, text)?; true } catch { _ => false }
+    if !written {
+        std.sys.AtomicFile.abort(move staged)
+        return false
+    }
+    try { std.sys.AtomicFile.commit_durable_staged(move staged, .Stable)?; true } catch {
+        e => {
+            if e.is_published() {
+                std.sys.Stdio.eprintln("mailbox-blood: session rewrite published but parent sync failed; refusing to acknowledge")
+            }
+            false
+        },
+    }
+}
+
+priv fn session_record_separator(existing: str) -> str {
+    if existing.len() > 0 && !existing.ends_with("\n") { "\n" } else { "" }
+}
+
+fn append_session_record(path: str, existing: str, record: str) -> bool needs { std.sys.Fs } {
+    let payload = session_record_separator(existing)
+    payload.push(record)
+    payload.push("\n")
     try {
-        let fd = std.sys.Fs.open(sessions_path(), std.sys.OpenHow.Append)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        let payload = prefix.clone()
-        payload.push(record)
-        payload.push("\n")
         std.sys.Fs.write_all(fd, payload)?
         true
     } catch { _ => false }
+}
+
+fn session_terminate(id: str, now: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = sessions_path()
+    let text = read_session_text(path) ?? return false
+    append_session_record(path, text, "-${id} ${std.text.show(now)}")
 }
 
 fn new_session_id() -> Option<str> needs { std.sys.Random } {
@@ -1284,33 +1475,27 @@ fn new_session_id() -> Option<str> needs { std.sys.Random } {
     .Some(id)
 }
 
-fn session_create(version: str, owner: str) -> Option<str>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random }
+fn session_create(version: str, owner: str, now: u64, ttl: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
 {
+    if ttl > std.u64.MAX - now {
+        return .None
+    }
+    let expires = now + ttl
+    let path = sessions_path()
+    let history = read_session_history(path, now, true) ?? return .None
     let attempts: u64 = 0
     while attempts < 3 {
         attempts += 1
         let id = new_session_id() ?? return .None
-        let (state, _, _) = session_lookup(id.clone())
-        if state == 1 || state == 3 {
-            // Live or terminated: ids are never reused, or the
-            // append would corrupt the lifecycle history.
+        // Check all issued ids, including expired ones and ids about
+        // to be pruned, before replacing anything on disk.
+        if history.entries.contains_str(id) {
             continue
         }
-        if state == 2 {
-            // Store unavailable/corrupt: appending would either fail
-            // or issue a session the next lookup cannot read.
-            return .None
-        }
-        let record = "+"
-        record.push(id.clone())
-        record.push(" ")
-        record.push(version.clone())
-        if owner.len() > 0 {
-            record.push(" ")
-            record.push(owner)
-        }
-        if session_append(record) {
+        let principal = if owner.len() == 0 { "-" } else { owner.clone() }
+        let record = "+${id} ${version} ${principal} ${std.text.show(now)} ${std.text.show(expires)}"
+        if write_session_issuance(path, history, now, ttl, record) {
             return .Some(id)
         }
         return .None
@@ -1940,7 +2125,7 @@ fn post_accept_ct_refusal(req: http.Request, cors: str)
 // Only MCP GET checks SSE Accept. /events may carry an MCP session
 // but does not require one, even when strict MCP sessions are enabled.
 // Order: auth 401, Origin 403, protocol-version header 400, session
-// (unknown/terminated 404 -- including an initialize carrying such
+// (unknown, terminated or expired: 404, including initialize with such
 // an id, per the MCP lifecycle: the client must re-initialize
 // without it; a live id on initialize re-issues fresh and leaves
 // the old session alone, unless its MCP-Protocol-Version header
@@ -1958,9 +2143,9 @@ fn post_accept_ct_refusal(req: http.Request, cors: str)
 // Content-Type) duplicated or non-UTF-8 fail closed; repeated
 // Accept fields combine. An absent MCP-Protocol-Version header is
 // assumed 2025-03-26 per spec and allowed.
-fn request_gate(req: http.Request, owner: str, is_initialize: bool, kind: u64, cors: str)
-    -> Option<http.Response>
-    needs { std.sys.Fs, std.sys.Env }
+fn request_gate(req: http.Request, owner: str, is_initialize: bool, kind: u64, cors: str,
+    now: Option<u64>, ttl: u64) -> Option<http.Response>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
 {
     let origin_h = header_values(req, "Origin")
     let origin = single_header(origin_h)
@@ -1986,7 +2171,7 @@ fn request_gate(req: http.Request, owner: str, is_initialize: bool, kind: u64, c
         return .Some(json_response_h(400, "{\"error\":\"duplicate or malformed Mcp-Session-Id\"}", cors))
     }
     if session is .Some(sid) {
-        let (state, negotiated, bound) = session_lookup(sid)
+        let (state, negotiated, bound) = session_lookup(sid, now, ttl)
         if state == 2 {
             if kind == 0 {
                 if store_error_body(req.body_bytes()) is .Some(err_body) {
@@ -2005,11 +2190,11 @@ fn request_gate(req: http.Request, owner: str, is_initialize: bool, kind: u64, c
             return .Some(json_response_h(500, rpc_error("null", -32603, "session store unavailable"), cors))
         }
         if state == 0 || state == 3 {
-            // Unknown/terminated id: 404 for every method,
+            // Unknown/terminated/expired id: 404 for every method,
             // initialize included (MCP 2025-06-18 session
             // management). The client starts over by sending a
             // new initialize WITHOUT a session id attached.
-            return .Some(json_response_h(404, "{\"error\":\"unknown or terminated session; re-initialize without Mcp-Session-Id\"}", cors))
+            return .Some(json_response_h(404, "{\"error\":\"unknown, terminated or expired session; re-initialize without Mcp-Session-Id\"}", cors))
         }
         if owner != bound {
             return .Some(json_response_h(403, "{\"error\":\"forbidden\"}", cors.clone()))
@@ -2140,7 +2325,9 @@ fn query_recipient(req: http.Request) -> (bool, bool, str) {
     }
 }
 
-layer Exchange.Mb(move config: AuthConfig): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Random, http.SseHub } {
+layer Exchange.Mb(move config: AuthConfig, session_ttl: u64): http.Exchange
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, http.SseHub }
+{
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", 0)?
         b.add(.Post, "/mcp", 1)?
@@ -2180,10 +2367,12 @@ layer Exchange.Mb(move config: AuthConfig): http.Exchange needs { std.sys.Fs, st
             h.push(cors)
             return http.Outcome.Reply(json_response_h(401, "{\"error\":\"unauthorized\"}", h))
         }
+        // Use a single wall-clock sample for gate and mutation.
+        let now = session_now()
         match req.route_id {
             1 => {
                 let is_init = body_is_initialize(req.body_bytes())
-                if request_gate(req, access.id, is_init, 0, cors) is .Some(refusal) {
+                if request_gate(req, access.id, is_init, 0, cors, now, session_ttl) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let (out, init_version) = process_body(req.body_bytes(), access)
@@ -2193,7 +2382,8 @@ layer Exchange.Mb(move config: AuthConfig): http.Exchange needs { std.sys.Fs, st
                         // response. If it cannot be recorded, fail
                         // closed with 500 instead of a session the
                         // next request would 404 on.
-                        let sid = session_create(version.clone(), access.id) ?? return http.Outcome.Reply(json_response_h(500, rpc_error(request_id_raw(req.body_bytes()), -32603, "session store unavailable"), cors))
+                        let issued: Option<str> = if now is .Some(ts) { session_create(version.clone(), access.id, ts, session_ttl) } else { .None }
+                        let sid = issued ?? return http.Outcome.Reply(json_response_h(500, rpc_error(request_id_raw(req.body_bytes()), -32603, "session store unavailable"), cors))
                         let h = cors.clone()
                         h.push("Mcp-Session-Id: ")
                         h.push(sid)
@@ -2209,7 +2399,7 @@ layer Exchange.Mb(move config: AuthConfig): http.Exchange needs { std.sys.Fs, st
                 http.Outcome.Reply(resp)
             }
             2 => {
-                if request_gate(req, access.id, false, 3, cors) is .Some(refusal) {
+                if request_gate(req, access.id, false, 3, cors, now, session_ttl) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let (present, valid, recipient) = query_recipient(req)
@@ -2234,7 +2424,7 @@ layer Exchange.Mb(move config: AuthConfig): http.Exchange needs { std.sys.Fs, st
                 // GET /mcp: no server-initiated MCP SSE stream here
                 // (live mailbox events are on the non-MCP /events);
                 // 405 is the spec-sanctioned answer.
-                if request_gate(req, access.id, false, 1, cors) is .Some(refusal) {
+                if request_gate(req, access.id, false, 1, cors, now, session_ttl) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let h = cors.clone()
@@ -2243,13 +2433,12 @@ layer Exchange.Mb(move config: AuthConfig): http.Exchange needs { std.sys.Fs, st
             }
             4 => {
                 // DELETE /mcp: explicit session termination.
-                if request_gate(req, access.id, false, 2, cors) is .Some(refusal) {
+                if request_gate(req, access.id, false, 2, cors, now, session_ttl) is .Some(refusal) {
                     return http.Outcome.Reply(refusal)
                 }
                 let sid = single_header(header_values(req, "Mcp-Session-Id")) ?? return http.Outcome.Reply(json_response_h(400, "{\"error\":\"Mcp-Session-Id header required\"}", cors))
-                let record = "-"
-                record.push(sid)
-                if !session_append(record) {
+                let terminated = if now is .Some(ts) { session_terminate(sid, ts) } else { false }
+                if !terminated {
                     return http.Outcome.Reply(json_response_h(500, rpc_error("null", -32603, "session store unavailable"), cors))
                 }
                 let resp = http.Response.text(204, "")
@@ -2272,6 +2461,11 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
             std.sys.Process.exit(2)
             return
         }
+        let session_ttl = load_session_ttl() ?? {
+            std.sys.Stdio.eprintln("mailbox-blood: invalid MAILBOX_BLOOD_SESSION_TTL_SECS (expected decimal 1..31536000); refusing to start")
+            std.sys.Process.exit(2)
+            return
+        }
         let p = port()
         provide {
             std.tasks.PoolTasks,
@@ -2279,7 +2473,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
             http.WorkerLane.None,
             http.PipeLane.None,
             http.Ticker.None,
-            Exchange.Mb(move config),
+            Exchange.Mb(move config, session_ttl),
         } {
             std.sys.Stdio.eprintln("mailbox-blood on ${std.text.show(p)}")
             http.serve_exchange(p)?

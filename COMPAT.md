@@ -28,12 +28,11 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   accepted leniently.
 - **Sessions**: a successful single-message `initialize` returns
   `Mcp-Session-Id: mb-<128-bit random hex>` (visible ASCII) plus
-  `MCP-Protocol-Version: <negotiated>`. Later POST/GET/DELETE with
-  an unknown or terminated session id get **404**; so does an
-  `initialize` carrying such an id (2025-06-18 session lifecycle:
-  the client re-initializes **without** the id attached, and the
-  fresh id differs from every previously issued one, startup
-  identity ids included). An
+  `MCP-Protocol-Version: <negotiated>`. An unknown, terminated or
+  expired session id gets **404**, including on `initialize`, POST,
+  GET, DELETE and new `/events` subscriptions that carry it. Check
+  expiry before ownership: another principal's expired id also gets
+  **404**. The client re-initializes **without** the id attached. An
   `initialize` carrying the caller's own *live* id re-issues fresh
   and leaves the old session alone. A live session owned by another
   principal or auth mode returns **403** with no issuance or
@@ -47,19 +46,79 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   terminated session or fake an unknown one, and
   lifecycle-inconsistent histories — duplicate creation,
   creation after termination, termination without creation,
-  duplicate termination — validated over the whole append-only
-  history before any lookup or append, with ids never reused)
+  duplicate termination — and malformed timestamps, validated
+  over the whole history before lookup, append or compaction)
   is **500** with JSON-RPC `-32603` preserving each identifiable
   request id, never 404 — the client
   must not discard a possibly-live session for a storage outage,
-  and the same id works again once the store is restored
+  and a still-live id works again once the store is restored
   (probe `[store]` + regression section 13).
-  Sessions are file-backed (`<data>.sessions`, append-only
-  `+id version principal` / `-id` records, omitting `principal`
-  for legacy sessions) and survive restart (probe +
-  regression restart sections: session usable after restart,
-  terminated session still 404 after a second restart); there is
-  no expiry or pruning yet, so the file grows unboundedly.
+  Sessions survive restart in `<data>.sessions`. New records are
+  `+<id> <version> <owner-or-dash> <created_unix_secs> <expires_unix_secs>`
+  and `-<id> <terminated_unix_secs>`; `-` in the owner field means no
+  principal. Timestamps are canonical ASCII unsigned decimal (no leading
+  zeros except `0`); the deadline must be 1..31536000 seconds after
+  creation. Only creation timestamps for ids without tombstones have
+  a wall-skew limit: more than 300 seconds ahead is corruption.
+  Terminated pairs stay terminated after clock rollback, but termination
+  more than 300 seconds before creation is still corruption.
+
+  `MAILBOX_BLOOD_SESSION_TTL_SECS` defaults to `604800` (7 days),
+  accepts canonical ASCII decimal `1..31536000`, and invalid values
+  (including empty or non-UTF-8) prevent startup. New sessions store
+  creation plus the TTL at issuance and expire at `now >= expires`,
+  independent of later TTL changes. Pre-fix four-field records derive
+  their deadline from creation plus the current TTL until expiry is
+  recorded or they are pruned. Legacy two- and three-field creation
+  records never expire; one-field tombstones are still accepted.
+
+  Lookup durably records expiry with a tombstone before returning 404.
+  Issuance also sweeps all expired ids without tombstones, except ids
+  pruned in that write. A failed expiry write is a store failure
+  (**500**/`-32603` for requests with replies), never a 404 or a live
+  session. Repeated 404s for a tombstoned id do not write. Raising TTL
+  cannot revive tombstoned or pruned ids, or extend a persisted deadline.
+  Lowering TTL can permanently expire four-field sessions on lookup or
+  issuance; it is not a reversible knob. Existing `/events` streams are
+  not closed by expiry; the check may record expiry at subscription time.
+
+  Do not roll the clock back across a deadline. Rollback before any
+  post-deadline lookup of that id or issuance sweep can delay expiry
+  (and excessive future skew in an unterminated record can make the
+  store unavailable). Rollback cannot undo a recorded expiry or prune.
+  For a mistaken expiry decision, re-initialize without the old id;
+  there is no un-expire operation. Offline sidecar repair is manual.
+- **Compaction**: on issuance, if the validated sidecar has **more
+  than 512 records** and something can be dropped, keep the exact bytes
+  of retained records in order. An expired creation can be dropped
+  directly. A terminated pair can be dropped only after a full current
+  TTL from its timed tombstone and, if creation is timed, once its
+  persisted deadline has passed (five fields) or it has aged a full
+  current TTL (four fields). Keep untimed tombstones and untimed live
+  records. No background task; the threshold is not a hard cap. Id
+  allocation checks the complete pre-prune history; after pruning,
+  non-reuse relies on 128-bit random ids, not a permanent list.
+  The sidecar must be a regular file, owned by one server instance.
+  Durable writes for expiry or compaction stage a `0600` file, flush
+  it, atomically rename it and flush the parent directory. An issuance
+  rewrite includes the sweep tombstones before the creation record. On
+  failure no id is returned; before rename the old file stays intact.
+  A post-rename directory flush failure can leave the replacement in
+  place, including a new record whose id was not disclosed. A tombstone
+  or missing id in a non-empty history is not acknowledged with 404
+  until the parent flush succeeds, even after restart. Append-only
+  issuance against non-empty history also requires this barrier; a new
+  rewrite performs its own parent flush. If the directory cannot be
+  opened for sync (e.g. Linux mode `0300` for a non-root owner), these
+  operations fail closed with `500`/`-32603` until permissions recover.
+  Existing live lookups do not change or acknowledge a disposition and
+  need no barrier. Missing/empty history has no rewrite to recover and
+  still returns 404 for an unknown id. Ordinary appends, including
+  DELETE, do not fsync their file data. Corrupt history is never rewritten.
+  The previous four-field reader rejects five-field records. Back up
+  the sidecar for a rollback; restoring an older snapshot may discard
+  later terminations and revive those sessions, so do not silently reuse
+  it as authoritative session history.
 - **Missing session id**: by default a request without
   `Mcp-Session-Id` is still served (legacy stateless CLI/daemon
   behaviour, and what `smoke_bench.py`/`regression.py` use).
@@ -254,14 +313,21 @@ inherits SIGINT as ignored). Whole-history session validation
 uses a keyed lifecycle index (near-linear): a regression seeds
 8,000 terminated sessions plus one live session and asserts
 ping, terminated reuse, healthz, and fresh initialize all
-complete well under the quadratic predecessor's ~8.7 s.
+complete well under the quadratic predecessor's ~8.7 s. The
+346-check regression suite also verifies TTL startup refusal, expiry
+on all session routes, legacy/ownership behavior, non-revival after a TTL
+raise or clock rollback, corruption without mutation, byte preservation
+through compaction, staging and post-rename parent-sync failures
+(with retries and restart), and the deletion-time tombstone receipt.
+Permission fixtures explicitly skip only when run locally as root;
+CI requires non-root and the unskipped result count.
 Initialize assertions are exact (HTTP status, mutually
 exclusive success/error envelopes — never `result` alongside
 `error` — correlation id with exact JSON type — boolean
 `true` never satisfies integer `1`, nor `42.0` integer `42` —
 negotiated version in body and singleton header, required
 `capabilities`/`serverInfo` on every success path, singleton
-fresh session id against the complete issued history
+fresh session id against the fixture's complete issued history
 (terminated and seeded ids included) with the returned id
 proven usable on EVERY successful initialize path — shared
 probe, startup identity (exact recorded version + ping under
@@ -290,8 +356,10 @@ treats only SP/HTAB as HTTP OWS — an NBSP before a parameter
 is malformed (415 request / rejected response), tokens are
 validated before ASCII case folding. Restart persistence
 proves DELETE itself wrote the tombstone (pre-DELETE sidecar
-bytes preserved verbatim plus exactly `-<sid>` appended;
-removing only the creation record fails), carries a live
+bytes preserved verbatim plus exactly `-<sid> <unix-seconds>` appended;
+removing only the creation record fails). Regression also deletes an
+aged live id and requires the timestamp to fall inside the observed
+DELETE interval, not at issuance. The restart probe carries a live
 sibling across the second restart, and compares the session
 sidecar prefix, so tombstone persistence cannot be confused
 with complete history loss.
@@ -311,8 +379,8 @@ the confirming read's own HTTP 200 plus a byte-identical
 message file across the broken-store notification,
 and raw fixtures send the canonical `Host: 127.0.0.1:<port>`
 authority like ordinary requests. Inherited
-`MAILBOX_BLOOD_REQUIRE_SESSION` / `MAILBOX_BLOOD_ALLOWED_ORIGINS`
-are cleared with the mode set explicitly per child. URL mode
+`MAILBOX_BLOOD_REQUIRE_SESSION`, `MAILBOX_BLOOD_ALLOWED_ORIGINS`
+and `MAILBOX_BLOOD_SESSION_TTL_SECS` are cleared for spawned fixtures. URL mode
 accepts only the canonical `http://127.0.0.1:PORT[/mcp]` form,
 matched against the whole original string — any other
 scheme/host/path, path parameters (`/mcp;tenant=staging`), empty

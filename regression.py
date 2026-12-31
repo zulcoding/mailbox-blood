@@ -115,11 +115,12 @@ from principal_fixture import (
 BIN = sys.argv[1]
 FAILURES = []
 CHECKS = [0]
+ROOT_PERMISSION_SKIPS = []
 
 # Independent assertion floor: literal expected total, not derived
 # from this run. Removing a check fails the run (CI also greps the
 # exact RESULT line). Update deliberately when adding checks.
-EXPECTED_CHECKS = 255
+EXPECTED_CHECKS = 346
 
 
 def free_port():
@@ -135,6 +136,14 @@ def check(label, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  {detail}" if detail else ""))
     if not cond:
         FAILURES.append(label)
+
+
+def skip_permission_checks_as_root(label, count):
+    if os.geteuid() != 0:
+        return False
+    ROOT_PERMISSION_SKIPS.append(count)
+    print(f"SKIP {label}: euid=0 bypasses directory permissions ({count} checks)")
+    return True
 
 
 def _ows_strip(value):
@@ -504,15 +513,22 @@ def tools_list_ok(resp, rid=1):
             and resp.get("result") == {"tools": EXPECTED_TOOLS})
 
 
-def tombstone_append_ok(before, after, sid):
+def tombstone_append_ok(before, after, sid, *, interval=None):
     """DELETE proof: the pre-DELETE sidecar bytes are preserved
-    verbatim and exactly the ``-<sid>`` tombstone line is
-    appended. Removing only the creation record (target then
-    404s as unknown, sibling unaffected) fails this."""
-    return after == before + f"-{sid}\n".encode()
+    verbatim and exactly one timestamped tombstone is appended.
+    Removing only the creation record (target then 404s as unknown,
+    sibling unaffected) fails this."""
+    if not before.endswith(b"\n") or not after.startswith(before):
+        return False
+    match = re.fullmatch(rb"-" + re.escape(sid.encode())
+                         + rb" (0|[1-9][0-9]{0,19})\n", after[len(before):])
+    if match is None:
+        return False
+    timestamp = int(match[1])
+    return timestamp < 2**64 and (interval is None or interval[0] <= timestamp <= interval[1])
 
 
-def ping_usable(srv, sid, version="2025-06-18", rid=9):
+def ping_usable(srv, sid, version="2025-06-18", rid=9, token="default"):
     """Returned id actually works: ping under it with the
     negotiated version, exact {} result, JSON media. Unissued/
     recycled ids (404) and version mismatches (400) fail."""
@@ -521,7 +537,7 @@ def ping_usable(srv, sid, version="2025-06-18", rid=9):
     try:
         status, headers, data = srv.call_h(
             "POST", "/mcp",
-            {"jsonrpc": "2.0", "id": rid, "method": "ping"},
+            {"jsonrpc": "2.0", "id": rid, "method": "ping"}, token=token,
             headers={"Mcp-Session-Id": sid,
                      "MCP-Protocol-Version": version})
     except OSError:
@@ -714,6 +730,7 @@ class Server:
             env.pop("MAILBOX_BLOOD_REQUIRE_SESSION", None)
             env.pop("MAILBOX_BLOOD_ALLOWED_ORIGINS", None)
             env.pop("MAILBOX_BLOOD_IMPORT_JSONL", None)
+            env.pop("MAILBOX_BLOOD_SESSION_TTL_SECS", None)
             if self.import_path:
                 env["MAILBOX_BLOOD_IMPORT_JSONL"] = self.import_path
             env.update(MAILBOX_BLOOD_TOKEN=self.token,
@@ -1370,7 +1387,7 @@ status, _ = srv.call("DELETE", "/mcp", headers={
 with open(path + ".sessions", "rb") as f:
     history12_before = f.read()
 # Tombstone proof: pre-DELETE bytes preserved + exactly
-# "-<psid>" appended; creation-removal-only DELETE fails here
+# "-<psid> <timestamp>" appended; creation-removal-only DELETE fails here
 # even though the target would still 404 as unknown.
 check("pr2 DELETE after restart 204 + tombstone appended to "
       "preserved pre-DELETE bytes",
@@ -1608,14 +1625,21 @@ _pre = b"+mb-" + b"a" * 32 + b" 2025-06-18\n"
 _sid_h = "mb-" + "a" * 32
 check("harness tombstone append rejects creation-removal, "
       "missing/extra bytes",
-      tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(),
-                          _sid_h)
+      tombstone_append_ok(_pre, _pre + f"-{_sid_h} 123\n".encode(), _sid_h)
       and not tombstone_append_ok(_pre, b"", _sid_h)
       and not tombstone_append_ok(_pre, _pre, _sid_h)
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h}\n".encode(), _sid_h)
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h} 01\n".encode(), _sid_h)
+      and tombstone_append_ok(_pre, _pre + f"-{_sid_h} 123\n".encode(), _sid_h,
+                              interval=(123, 124))
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h} 122\n".encode(), _sid_h,
+                                  interval=(123, 124))
+      and not tombstone_append_ok(_pre, _pre + f"-{_sid_h} 125\n".encode(), _sid_h,
+                                  interval=(123, 124))
       and not tombstone_append_ok(
-          _pre, _pre + f"-{_sid_h}\n".encode() + b"x", _sid_h)
+          _pre, _pre + f"-{_sid_h} 123\n".encode() + b"x", _sid_h)
       and not tombstone_append_ok(
-          _pre, _pre + b"-mb-" + b"b" * 32 + b"\n", _sid_h))
+          _pre, _pre + b"-mb-" + b"b" * 32 + b" 123\n", _sid_h))
 
 # Exception inside a Server lifetime: child killed, files removed.
 orphan_path = cleanup_fixture()
@@ -1676,7 +1700,10 @@ with Server(path) as srv:
     with open(sessions, "rb") as f:
         terminated = f.read()
     with open(sessions, "wb") as f:
-        f.write(terminated[:-6] + b"\n")  # truncate tombstone 5 chars
+        full = f"-{tsid} ".encode()
+        short = terminated.replace(b"\n" + full, f"\n-{tsid[:-5]} ".encode(), 1)
+        assert short != terminated
+        f.write(short)  # truncate the id, not the timestamps
     status, data = ping14(tsid)
     check("pr2-r4 truncated tombstone ping 500/-32603, id preserved "
           "(not resurrected)",
@@ -2528,6 +2555,7 @@ def principal_startup_probe():
             env = dict(without_auth_env(), MAILBOX_BLOOD_DATA=data,
                        MAILBOX_BLOOD_PORT=str(free_port()),
                        MAILBOX_BLOOD_IMPORT_JSONL="")
+            env.pop("MAILBOX_BLOOD_SESSION_TTL_SECS", None)
             env.update(auth)
             started = []
             try:
@@ -2793,8 +2821,488 @@ def principal_policy_probe():
                               for frame, (kind, data) in zip(frames, want)), repr(frames))
 
 
+def session_expiry_probe():
+    """Use old/live on-disk timestamps; no sleep to cross an expiry boundary."""
+    now = int(time.time())
+    ttl = 86400
+    default_ttl = 604800
+    max_ttl = 31536000
+    old = now - 2 * default_ttl
+    decimal = rb"(0|[1-9][0-9]{0,19})"
+    version = "2025-06-18"
+    expiry_var = "MAILBOX_BLOOD_SESSION_TTL_SECS"
+    ping = {"jsonrpc": "2.0", "id": "expiry", "method": "ping"}
+    init = {"jsonrpc": "2.0", "id": "expiry", "method": "initialize",
+            "params": {"protocolVersion": version}}
+    tools = {**ping, "method": "tools/list"}
+    tokens = PRINCIPAL_TOKENS  # dummy fixtures only
+    auth = {**principal_env({}, tokens=tokens), "MAILBOX_BLOOD_TOKEN": None}
+
+    def sid(n):
+        return f"mb-{n:032x}"
+
+    def create(n, fields, ending="\n"):
+        return f"+{sid(n)} {fields}{ending}".encode()
+
+    def end(n, ts=None):
+        return (f"-{sid(n)}" + (f" {ts}" if ts is not None else "") + "\n").encode()
+
+    def headers(n, protocol=version):
+        return {"Mcp-Session-Id": sid(n), "MCP-Protocol-Version": protocol}
+
+    def events_refused(srv, n, token):
+        # Inspect the head only: a regression must not wait on an open SSE body.
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+        try:
+            conn.request("GET", "/events", headers={**headers(n),
+                         "Accept": "text/event-stream", "Authorization": f"Bearer {token}"})
+            with conn.getresponse() as resp:
+                return resp.status == 404 and no_issuance_ok(Headers(resp.getheaders()))
+        finally:
+            conn.close()
+
+    path = with_data("")
+    sidecar = path + ".sessions"
+    # ID 1 is younger than the configured TTL but past its deadline;
+    # ID 2 is expired by the lower TTL, but not by the default TTL;
+    # ID 3 is older than the configured TTL but still before its deadline.
+    fixtures = (create(1, f"{version} alice {now - 60} {now - 1}")
+                + create(2, f"{version} alice {now - 2 * ttl}")
+                + create(3, f"{version} alice {old} {now + default_ttl}")
+                + create(4, version) + create(5, f"{version} alice")
+                + create(6, f"{version} alice {now + 120} {now + 120 + max_ttl}", ""))
+    with open(sidecar, "wb") as f:
+        f.write(fixtures)
+    with Server(path, {**auth, expiry_var: str(ttl)}) as srv:
+        for label, method, body, route in (
+                ("ping", "POST", ping, "/mcp"), ("tools", "POST", tools, "/mcp"),
+                ("initialize", "POST", init, "/mcp"), ("DELETE", "DELETE", None, "/mcp"),
+                ("GET", "GET", None, "/mcp")):
+            for actor in ("alice", "bob"):
+                st, h, _ = srv.call_h(method, route, body, token=tokens[actor],
+                                      headers={**headers(1), "Accept": "application/json, text/event-stream"})
+                check(f"session expiry: {label} returns 404 for {actor}, no issuance",
+                      st == 404 and no_issuance_ok(h), str(st))
+                if label == "ping" and actor == "alice":
+                    observed_5 = db_bytes(sidecar)
+                    match = re.fullmatch(re.escape(fixtures + b"\n-" + sid(1).encode())
+                                         + rb" " + decimal + rb"\n", observed_5)
+                    check("session expiry: first 5-field 404 preserves bytes and appends one tombstone",
+                          match is not None and now <= int(match[1]) <= int(time.time()))
+        for actor in ("alice", "bob"):
+            check(f"session expiry: /events refuses {actor} with 404",
+                  events_refused(srv, 1, tokens[actor]))
+        check("session expiry: repeated 5-field 404s leave materialized bytes unchanged",
+              db_bytes(sidecar) == observed_5)
+        for actor in ("bob", "alice"):
+            st, h, _ = srv.call_h("POST", "/mcp", ping, token=tokens[actor], headers=headers(2))
+            check(f"session expiry: expired 4-field ping returns 404 for {actor}, no issuance",
+                  st == 404 and no_issuance_ok(h), str(st))
+            if actor == "bob":
+                observed_both = db_bytes(sidecar)
+                match = re.fullmatch(re.escape(observed_5 + b"-" + sid(2).encode())
+                                     + rb" " + decimal + rb"\n", observed_both)
+                check("session expiry: first 4-field 404 preserves bytes and appends one tombstone",
+                      match is not None and now <= int(match[1]) <= int(time.time()))
+        check("session expiry: repeated 4-field 404 leaves materialized bytes unchanged",
+              db_bytes(sidecar) == observed_both)
+        check("session expiry: live 5-field and legacy 3-field sessions are usable by owner",
+              ping_usable(srv, sid(3), token=tokens["alice"])
+              and ping_usable(srv, sid(5), token=tokens["alice"]))
+        for n in (3, 5):
+            st, _, _ = srv.call_h("POST", "/mcp", ping, token=tokens["bob"], headers=headers(n))
+            check(f"session expiry: other principal still gets 403 for live id {n}", st == 403, str(st))
+        check("session expiry: timestamp within future clock skew remains usable",
+              ping_usable(srv, sid(6), token=tokens["alice"]))
+        st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
+        fresh = h.get("mcp-session-id", "")
+        check("session expiry: fresh initialization and ping work beside expired records",
+              initialize_reply_ok(st, h, body, "expiry", version, {sid(n) for n in range(1, 7)})
+              and ping_usable(srv, fresh, token=tokens["alice"]))
+        issued = db_bytes(sidecar)
+        match = re.fullmatch(re.escape(observed_both + b"+" + fresh.encode()
+                                      + f" {version} alice ".encode())
+                             + decimal + rb" " + decimal + rb"\n", issued)
+        check("session expiry: issuance persists a 5-field deadline at configured TTL",
+              match is not None and now <= int(match[1]) <= int(time.time())
+              and int(match[2]) - int(match[1]) == ttl)
+        srv.restart()
+        check("session expiry: expired remains 404 and fresh usable after restart",
+              srv.call("POST", "/mcp", ping, token=tokens["alice"], headers=headers(1))[0] == 404
+              and ping_usable(srv, fresh, token=tokens["alice"]))
+        srv.extra_env[expiry_var] = str(max_ttl)
+        srv.restart()
+        for n in (1, 2):
+            st, h, _ = srv.call_h("POST", "/mcp", ping, token=tokens["alice"], headers=headers(n))
+            check(f"session expiry: materialized id {n} stays 404 with raised TTL, bytes unchanged",
+                  st == 404 and no_issuance_ok(h) and db_bytes(sidecar) == issued, str(st))
+        check("session expiry: live 5-field and legacy untimed ids work with raised TTL",
+              ping_usable(srv, sid(3), token=tokens["alice"])
+              and ping_usable(srv, sid(5), token=tokens["alice"]))
+
+    path = with_data("")
+    with open(path + ".sessions", "wb") as f:
+        # 60 seconds old is not expired by the default, but is by TTL=1.
+        f.write(create(2, f"{version} - {now - 60}") + create(4, version))
+    with Server(path, {expiry_var: "1"}) as srv:
+        for label, method, body in (("ping", "POST", ping), ("initialize", "POST", init),
+                                    ("DELETE", "DELETE", None)):
+            st, h, _ = srv.call_h(method, "/mcp", body, headers=headers(2))
+            check(f"session expiry: TTL=1 legacy-mode v2 {label} returns 404",
+                  st == 404 and no_issuance_ok(h), str(st))
+        check("session expiry: legacy 2-field session still usable with TTL=1", ping_usable(srv, sid(4)))
+
+    # Both expiry writes need a staged sibling, even without compaction.
+    with tempfile.TemporaryDirectory(prefix="mailbox-expiry-readonly-") as directory:
+        path = os.path.join(directory, "mailbox.db")
+        sidecar = path + ".sessions"
+        unswept = create(1, f"{version} alice {now - 60} {now - 1}") + create(2, f"{version} alice {old}", "")
+        with open(sidecar, "wb") as f:
+            f.write(unswept)
+        with Server(path, {**auth, expiry_var: str(ttl)}) as srv:
+            if not skip_permission_checks_as_root("lookup/sweep staging failures", 2):
+                os.chmod(directory, 0o500)
+                try:
+                    st, h, body = srv.call_h("POST", "/mcp", ping, token=tokens["alice"], headers=headers(1))
+                    check("session expiry: lookup staging failure gives 500/-32603, bytes unchanged",
+                          st == 500 and no_issuance_ok(h) and json_media_ok(h)
+                          and jsonrpc_error_ok(decode_json(body), "expiry", -32603)
+                          and db_bytes(sidecar) == unswept)
+                    st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
+                    check("session expiry: sweep staging failure gives 500, bytes unchanged, no issuance",
+                          rejected_initialize_ok(st, h, body, "expiry", 500, -32603)
+                          and db_bytes(sidecar) == unswept)
+                finally:
+                    os.chmod(directory, 0o700)
+            st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
+            fresh = h.get("mcp-session-id", "")
+            swept = db_bytes(sidecar)
+            match = re.fullmatch(re.escape(unswept + b"\n-" + sid(1).encode() + b" ")
+                                 + decimal + re.escape(b"\n-" + sid(2).encode() + b" ")
+                                 + rb"\1" + re.escape(b"\n+" + fresh.encode() + f" {version} alice ".encode())
+                                 + rb"\1 " + decimal + rb"\n", swept)
+            check("session expiry: issuance sweeps unpresented ids before new creation, preserving prefix",
+                  initialize_reply_ok(st, h, body, "expiry", version, {sid(1), sid(2)})
+                  and match is not None and now <= int(match[1]) <= int(time.time())
+                  and int(match[2]) - int(match[1]) == ttl)
+            srv.extra_env[expiry_var] = str(max_ttl)
+            srv.restart()
+            check("session expiry: swept ids stay 404 after restart with raised TTL, bytes unchanged",
+                  all(srv.call("POST", "/mcp", ping, token=tokens["alice"], headers=headers(n))[0] == 404
+                      for n in (1, 2)) and db_bytes(sidecar) == swept)
+
+    path = with_data("")
+    sidecar = path + ".sessions"
+    rollback_fixture = create(1, f"{version} alice {now - 60} {now - 1}")
+    with open(sidecar, "wb") as f:
+        f.write(rollback_fixture)
+    with Server(path, auth) as srv:
+        st, _, _ = srv.call_h("POST", "/mcp", ping, token=tokens["alice"], headers=headers(1))
+        decided = db_bytes(sidecar)
+        check("session expiry: rollback fixture is materialized before shifting timestamps",
+              st == 404 and tombstone_append_ok(rollback_fixture, decided, sid(1)))
+        # Shift every persisted timestamp, not the wall clock. Both the
+        # creation and tombstone now lie beyond the live-record skew allowance.
+        shifted = re.sub(rb"(?<= )[0-9]+(?= |\n)",
+                         lambda m: str(int(m[0]) + 7200).encode(), decided)
+        with open(sidecar, "wb") as f:
+            f.write(shifted)
+        srv.restart()
+        check("session expiry: materialized id stays 404 after two-hour clock rollback, bytes unchanged",
+              srv.call("POST", "/mcp", ping, token=tokens["alice"], headers=headers(1))[0] == 404
+              and db_bytes(sidecar) == shifted)
+
+    path = with_data("")
+    sidecar = path + ".sessions"
+    # 512 records exactly. Include a CRLF kept record, mixed versions,
+    # untimed live + terminated history, and a recently terminated v2 pair.
+    live = create(3, f"2025-03-26 alice {now}", "\r\n")
+    legacy = create(5, f"{version} alice")
+    recent_dead = create(7, f"{version} alice {now}") + end(7, now)
+    legacy_dead = create(8, version) + end(8)
+    short_age = create(9, f"{version} alice {now - 60}")
+    # This ended pair is old enough by age, but its deadline has not passed.
+    future_dead = create(100, f"{version} alice {old} {now + default_ttl}") + end(100, old)
+    old_pairs = b"".join(create(n, f"{version} alice {old} {old + default_ttl}") + end(n, old)
+                         for n in range(101, 351))
+    first_expired = create(10, f"{version} alice {old}")
+    recent_expired = create(11, f"{version} alice {old}") + end(11, now)
+    mixed = (live + future_dead + old_pairs + legacy + recent_dead + legacy_dead
+             + short_age + first_expired + recent_expired)
+    assert len(mixed.splitlines()) == 512
+    with open(sidecar, "wb") as f:
+        f.write(mixed)
+    with Server(path, auth) as srv:
+        st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
+        first = h.get("mcp-session-id", "")
+        over_bound = db_bytes(sidecar)
+        swept_at_bound = re.fullmatch(rb"-" + re.escape(sid(10).encode()) + rb" " + decimal
+                                      + rb"\n\+" + re.escape(first.encode()) + rb" 2025-06-18 alice \1 "
+                                      + decimal + rb"\n", over_bound[len(mixed):])
+        check("session prune: exactly 512 records sweeps and issues, no pruning",
+              initialize_reply_ok(st, h, body, "expiry", version, {sid(n) for n in range(351)})
+              and over_bound.startswith(mixed) and swept_at_bound is not None
+              and int(swept_at_bound[2]) - int(swept_at_bound[1]) == default_ttl)
+        kept = live + future_dead + legacy + recent_dead + legacy_dead + short_age + first_expired + recent_expired
+        kept += over_bound[len(mixed):]
+        # Above the threshold, prune unpresented expired records directly,
+        # including the 5-field creation younger than the default TTL.
+        over_bound += (create(13, f"{version} alice {now - 60} {now - 1}")
+                       + create(14, f"{version} alice {old}"))
+
+        for label, wrong in (
+                ("non-decimal", create(12, f"{version} alice 1e9")),
+                ("negative", create(12, f"{version} alice -1")),
+                ("plus sign", create(12, f"{version} alice +1")),
+                ("leading zero", create(12, f"{version} alice 01")),
+                ("integer overflow", create(12, f"{version} alice {2**64}")),
+                ("far future", create(12, f"{version} alice {now + 86400}")),
+                ("non-decimal expiry", create(12, f"{version} alice {old} x")),
+                ("expiry at creation", create(12, f"{version} alice {old} {old}")),
+                ("expiry span exceeds maximum", create(12, f"{version} alice {old} {old + max_ttl + 1}")
+                 + end(12, now)),
+                ("non-canonical expiry", create(12, f"{version} alice {old} 0{now}")),
+                ("extra sixth creation field", create(12, f"{version} alice {old} {now} x")),
+                ("missing creation timestamp", create(12, f"{version} alice ")),
+                ("legacy placeholder", create(12, f"{version} -")),
+                ("bad tombstone timestamp", end(3, "0x1")),
+                ("empty tombstone timestamp", end(3, "")),
+                ("extra tombstone field", end(3, f"{now} x")),
+                ("tombstone predates creation beyond skew", end(3, old))):
+            with open(sidecar, "wb") as f:
+                f.write(over_bound + wrong)
+            p, ph, pb = srv.call_h("POST", "/mcp", ping, token=tokens["alice"],
+                                    headers=headers(3, "2025-03-26"))
+            i, ih, ib = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
+            check(f"session prune: {label} fails lookup and initialize closed; bytes unchanged",
+                  p == 500 and json_media_ok(ph) and jsonrpc_error_ok(decode_json(pb), "expiry", -32603)
+                  and rejected_initialize_ok(i, ih, ib, "expiry", 500, -32603)
+                  and db_bytes(sidecar) == over_bound + wrong)
+
+        with open(sidecar, "wb") as f:
+            f.write(over_bound)
+        # The reader and old append path can still access the regular
+        # file, but compaction cannot stage a sibling in a read-only dir.
+        # Exercise the failure on the non-root Actions runner.
+        if not skip_permission_checks_as_root("prune staging failure", 1):
+            with tempfile.TemporaryDirectory(prefix="mailbox-prune-readonly-") as directory:
+                blocked_path = os.path.join(directory, "mailbox.db")
+                blocked_store = blocked_path + ".sessions"
+                with open(blocked_store, "wb") as f:
+                    f.write(over_bound)
+                with Server(blocked_path, auth) as blocked:
+                    os.chmod(directory, 0o500)
+                    try:
+                        p = ping_usable(blocked, sid(3), "2025-03-26", token=tokens["alice"])
+                        i, ih, ib = blocked.call_h("POST", "/mcp", init, token=tokens["alice"])
+                        check("session prune: staging failure gives 500, preserves old file, no issuance",
+                              p and rejected_initialize_ok(i, ih, ib, "expiry", 500, -32603)
+                              and db_bytes(blocked_store) == over_bound)
+                    finally:
+                        os.chmod(directory, 0o700)
+
+        st, h, body = srv.call_h("POST", "/mcp", init, token=tokens["alice"])
+        fresh = h.get("mcp-session-id", "")
+        compacted = db_bytes(sidecar)
+        extra = re.fullmatch(rb"\+" + re.escape(fresh.encode())
+                             + rb" 2025-06-18 alice " + decimal + rb" " + decimal + rb"\n",
+                             compacted[len(kept):])
+        check("session prune: above 512 drops old pairs and expired records, keeps exact bytes/order",
+              len(compacted) < len(over_bound) and compacted.startswith(kept)
+              and extra is not None and now <= int(extra[1]) <= int(time.time())
+              and int(extra[2]) - int(extra[1]) == default_ttl
+              and (os.stat(sidecar).st_mode & 0o077) == 0
+              and initialize_reply_ok(st, h, body, "expiry", version, {first, *(sid(n) for n in range(351))}))
+        srv.restart()
+        check("session prune: unchanged after restart; retained owned/legacy and newly issued ids work",
+              db_bytes(sidecar) == compacted and ping_usable(srv, sid(3), "2025-03-26", token=tokens["alice"])
+              and ping_usable(srv, sid(5), token=tokens["alice"])
+              and ping_usable(srv, first, token=tokens["alice"])
+              and ping_usable(srv, fresh, token=tokens["alice"]))
+        check("session prune: retained live id still rejects a different owner",
+              srv.call("POST", "/mcp", ping, token=tokens["bob"], headers=headers(3, "2025-03-26"))[0] == 403)
+        srv.extra_env = {**auth, expiry_var: str(max_ttl)}
+        srv.restart()
+        for n in (101, 10, 7, 8, 11, 13, 14, 100):
+            check(f"session prune: pruned or retained inactive id {n} still 404 after restart with raised TTL",
+                  srv.call("POST", "/mcp", ping, token=tokens["alice"], headers=headers(n))[0] == 404
+                  and db_bytes(sidecar) == compacted)
+
+
+def session_sync_recovery_probe():
+    # Linux 0300: the server can read a known file, stage, fsync and
+    # rename, but opening the directory for fsync fails. Prove that
+    # publication actually happened; an early staging failure is not coverage.
+    if skip_permission_checks_as_root("published session rewrite recovery", 13):
+        return
+    version = "2025-06-18"
+    now = int(time.time())
+    old = now - 2 * 604800
+    ping = {"jsonrpc": "2.0", "id": "sync", "method": "ping"}
+    init = {**ping, "method": "initialize", "params": {"protocolVersion": version}}
+
+    def sid(n):
+        return f"mb-{n:032x}"
+
+    def seed(n, created, expires):
+        return f"+{sid(n)} {version} - {created} {expires}\n".encode()
+
+    def ask(srv, n, body=ping):
+        return srv.call_h("POST", "/mcp", body, headers={"Mcp-Session-Id": sid(n)})
+
+    def store_error(reply):
+        st, h, body = reply
+        return (st == 500 and no_issuance_ok(h) and json_media_ok(h)
+                and jsonrpc_error_ok(decode_json(body), "sync", -32603))
+
+    expired = seed(1, now - 60, now - 1)
+    live = seed(2, now - 3600, now + 604800)
+    initial = expired + live
+    with tempfile.TemporaryDirectory(prefix="mailbox-expiry-dirsync-") as directory:
+        path = os.path.join(directory, "mailbox.db")
+        sidecar = path + ".sessions"
+        with open(sidecar, "wb") as f:
+            f.write(initial)
+        with Server(path) as srv:
+            os.chmod(directory, 0o300)
+            try:
+                first = ask(srv, 1)
+                published = db_bytes(sidecar)
+                check("session dirsync: first lookup 500 after exactly one expiry tombstone was published",
+                      store_error(first) and tombstone_append_ok(initial, published, sid(1)))
+                check("session dirsync: repeated expiry lookup and initialize-with-id fail closed",
+                      store_error(ask(srv, 1)) and store_error(ask(srv, 1, init))
+                      and db_bytes(sidecar) == published)
+                check("session dirsync: an already-live id still works without parent sync",
+                      ping_usable(srv, sid(2)))
+                srv.restart()
+                check("session dirsync: restart under the same permissions cannot acknowledge expiry",
+                      store_error(ask(srv, 1)) and db_bytes(sidecar) == published)
+            finally:
+                os.chmod(directory, 0o700)
+            check("session dirsync: restored permissions recover expiry 404, unchanged after restart",
+                  ask(srv, 1)[0] == 404 and db_bytes(sidecar) == published)
+            srv.restart()
+            check("session dirsync: no duplicate expiry tombstone after recovery and another restart",
+                  ask(srv, 1)[0] == 404 and tombstone_append_ok(initial, db_bytes(sidecar), sid(1))
+                  and db_bytes(sidecar) == published)
+
+    with tempfile.TemporaryDirectory(prefix="mailbox-sweep-dirsync-") as directory:
+        path = os.path.join(directory, "mailbox.db")
+        sidecar = path + ".sessions"
+        with open(sidecar, "wb") as f:
+            f.write(initial)
+        with Server(path) as srv:
+            os.chmod(directory, 0o300)
+            try:
+                first = srv.call_h("POST", "/mcp", init)
+                published = db_bytes(sidecar)
+                match = re.fullmatch(re.escape(initial + f"-{sid(1)} ".encode())
+                                     + rb"([0-9]+)\n\+mb-[0-9a-f]{32} 2025-06-18 - \1 ([0-9]+)\n",
+                                     published)
+                check("session dirsync: failed sweep publishes one expiry tombstone but issues no id",
+                      store_error(first) and match is not None
+                      and int(match[2]) - int(match[1]) == 604800)
+                check("session dirsync: failed sweep cannot be acknowledged by lookup or retry",
+                      store_error(ask(srv, 1)) and store_error(srv.call_h("POST", "/mcp", init))
+                      and db_bytes(sidecar) == published)
+            finally:
+                os.chmod(directory, 0o700)
+            srv.restart()
+            check("session dirsync: after sweep recovery and restart, one tombstone still gives 404",
+                  ask(srv, 1)[0] == 404 and match is not None and db_bytes(sidecar) == published)
+
+    with tempfile.TemporaryDirectory(prefix="mailbox-prune-dirsync-") as directory:
+        path = os.path.join(directory, "mailbox.db")
+        sidecar = path + ".sessions"
+        recently_deleted = seed(3, now - 60, now - 1) + f"-{sid(3)} {now}\n".encode()
+        prunable = b"".join(seed(n, old, old + 60) + f"-{sid(n)} {old + 60}\n".encode()
+                            for n in range(10, 270))
+        # This 5-field id is expired but not yet marked. In an above-bound
+        # rewrite it is dropped alongside the old pairs. The recent pair stays.
+        with open(sidecar, "wb") as f:
+            f.write(initial + prunable + recently_deleted)
+        with Server(path) as srv:
+            os.chmod(directory, 0o300)
+            try:
+                first = srv.call_h("POST", "/mcp", init)
+                published = db_bytes(sidecar)
+                match = re.fullmatch(re.escape(live + recently_deleted)
+                                     + rb"\+(mb-[0-9a-f]{32}) 2025-06-18 - ([0-9]+) ([0-9]+)\n",
+                                     published)
+                check("session dirsync: failed initialize publishes compacted bytes but returns no id",
+                      store_error(first) and match is not None
+                      and int(match[3]) - int(match[2]) == 604800)
+                check("session dirsync: unknown pruned and retained terminated ids both fail closed",
+                      all(store_error(ask(srv, n)) for n in (1, 3, 10))
+                      and db_bytes(sidecar) == published)
+                srv.restart()
+                check("session dirsync: append-only initialize retry is refused after restart",
+                      store_error(srv.call_h("POST", "/mcp", init)) and store_error(ask(srv, 1))
+                      and db_bytes(sidecar) == published)
+            finally:
+                os.chmod(directory, 0o700)
+            st, h, body = srv.call_h("POST", "/mcp", init)
+            fresh = h.get("mcp-session-id", "")
+            after = db_bytes(sidecar)
+            check("session dirsync: recovered issuance works and pruned/terminated ids stay 404",
+                  initialize_reply_ok(st, h, body, "sync", version,
+                                      {sid(1), sid(2), sid(3), match[1].decode()} if match else set())
+                  and ping_usable(srv, fresh) and after.startswith(published)
+                  and len(after[len(published):].splitlines()) == 1
+                  and all(ask(srv, n)[0] == 404 for n in (1, 3, 10)))
+
+
+def session_delete_receipt_probe():
+    now = int(time.time())
+    sid = "mb-" + "0" * 31 + "a"
+    original = f"+{sid} 2025-06-18 - {now - 86400} {now + 86400}\n".encode()
+    path = with_data("")
+    sidecar = path + ".sessions"
+    with open(sidecar, "wb") as f:
+        f.write(original)
+    with Server(path) as srv:
+        usable = ping_usable(srv, sid)
+        before = int(time.time())
+        st, _, body = srv.call_h("DELETE", "/mcp", headers={"Mcp-Session-Id": sid})
+        after = int(time.time())
+        check("session DELETE: aged live session appends one tombstone timestamped at deletion",
+              usable and st == 204 and body == ""
+              and tombstone_append_ok(original, db_bytes(sidecar), sid, interval=(before, after)))
+
+
+def session_ttl_startup_probe():
+    with tempfile.TemporaryDirectory(prefix="mailbox-session-ttl-") as tmp:
+        data = os.path.join(tmp, "mailbox.db")
+        for label, value in (("empty", ""), ("zero", "0"), ("leading zero", "01"),
+                             ("too large", "31536001"), ("overflow", str(2**64)),
+                             ("negative", "-1"), ("whitespace", " 1"), ("non-decimal", "1e2"),
+                             ("non-UTF8", os.fsdecode(b"\xff"))):
+            # This probe never sends a request: a timeout is a failure.
+            env = dict(without_auth_env(), MAILBOX_BLOOD_DATA=data,
+                       MAILBOX_BLOOD_PORT=str(free_port()), MAILBOX_BLOOD_TOKEN="dummy-ttl-config",
+                       MAILBOX_BLOOD_IMPORT_JSONL="", MAILBOX_BLOOD_SESSION_TTL_SECS=value)
+            started = []
+            try:
+                proc = _popen_sigint_safe([BIN], env, started.append, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+                rc = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                rc = None
+            finally:
+                if started and started[0].poll() is None:
+                    started[0].kill()
+                    started[0].wait()
+            check(f"session TTL startup rejects {label} (exit 2, no files)",
+                  rc == 2 and not os.listdir(tmp), f"rc={rc}")
+
+
 principal_startup_probe()
 principal_policy_probe()
+session_expiry_probe()
+session_sync_recovery_probe()
+session_delete_receipt_probe()
+session_ttl_startup_probe()
 
 _temp_snapshot = list(_TEMP_FILES) + [p + suffix
                                       for p in _TEMP_FILES
@@ -2808,9 +3316,11 @@ check("temp fixtures cleaned up (data, .sessions, dirs)",
       not any(os.path.exists(p) for p in _temp_snapshot),
       str([p for p in _temp_snapshot if os.path.exists(p)]))
 
-if CHECKS[0] != EXPECTED_CHECKS:
+root_skips = sum(ROOT_PERMISSION_SKIPS)
+if CHECKS[0] + root_skips != EXPECTED_CHECKS:
     FAILURES.append(
-        f"assertion floor: {CHECKS[0]} != {EXPECTED_CHECKS} checks")
-print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES
-      else f"ALL PASS ({CHECKS[0]} checks)")
+        f"assertion floor: {CHECKS[0]} executed + {root_skips} root skips != {EXPECTED_CHECKS}")
+summary = (f"PASS WITH SKIPS ({CHECKS[0]} checks, {root_skips} skipped as root)"
+           if root_skips else f"ALL PASS ({CHECKS[0]} checks)")
+print("RESULT", ("FAIL " + ",".join(FAILURES)) if FAILURES else summary)
 sys.exit(1 if FAILURES else 0)
