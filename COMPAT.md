@@ -102,9 +102,19 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   Durable writes for expiry or compaction stage a `0600` file, flush
   it, atomically rename it and flush the parent directory. An issuance
   rewrite includes the sweep tombstones before the creation record. On
-  failure no id is returned; a post-rename directory flush failure can
-  leave the replacement in place, including any new record. Normal
-  appends still don't fsync. Corrupt history is never rewritten.
+  failure no id is returned; before rename the old file stays intact.
+  A post-rename directory flush failure can leave the replacement in
+  place, including a new record whose id was not disclosed. A tombstone
+  or missing id in a non-empty history is not acknowledged with 404
+  until the parent flush succeeds, even after restart. Append-only
+  issuance against non-empty history also requires this barrier; a new
+  rewrite performs its own parent flush. If the directory cannot be
+  opened for sync (e.g. Linux mode `0300` for a non-root owner), these
+  operations fail closed with `500`/`-32603` until permissions recover.
+  Existing live lookups do not change or acknowledge a disposition and
+  need no barrier. Missing/empty history has no rewrite to recover and
+  still returns 404 for an unknown id. Ordinary appends, including
+  DELETE, do not fsync their file data. Corrupt history is never rewritten.
   The previous four-field reader rejects five-field records. Back up
   the sidecar for a rollback; restoring an older snapshot may discard
   later terminations and revive those sessions, so do not silently reuse
@@ -304,10 +314,13 @@ uses a keyed lifecycle index (near-linear): a regression seeds
 8,000 terminated sessions plus one live session and asserts
 ping, terminated reuse, healthz, and fresh initialize all
 complete well under the quadratic predecessor's ~8.7 s. The
-332-check regression suite also verifies TTL startup refusal, expiry
+346-check regression suite also verifies TTL startup refusal, expiry
 on all session routes, legacy/ownership behavior, non-revival after a TTL
 raise or clock rollback, corruption without mutation, byte preservation
-through compaction, and expiry/compaction staging failures.
+through compaction, staging and post-rename parent-sync failures
+(with retries and restart), and the deletion-time tombstone receipt.
+Permission fixtures explicitly skip only when run locally as root;
+CI requires non-root and the unskipped result count.
 Initialize assertions are exact (HTTP status, mutually
 exclusive success/error envelopes — never `result` alongside
 `error` — correlation id with exact JSON type — boolean
@@ -344,7 +357,9 @@ is malformed (415 request / rejected response), tokens are
 validated before ASCII case folding. Restart persistence
 proves DELETE itself wrote the tombstone (pre-DELETE sidecar
 bytes preserved verbatim plus exactly `-<sid> <unix-seconds>` appended;
-removing only the creation record fails), carries a live
+removing only the creation record fails). Regression also deletes an
+aged live id and requires the timestamp to fall inside the observed
+DELETE interval, not at issuance. The restart probe carries a live
 sibling across the second restart, and compares the session
 sidecar prefix, so tombstone persistence cannot be confused
 with complete history loss.

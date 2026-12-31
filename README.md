@@ -183,8 +183,12 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   ownership, including on DELETE and when opening `/events`. Expiry does
   not close existing streams. Issuance also records any expired ids it
   doesn't prune, in the same write as the new session. If that write fails,
-  the session store fails closed (`500`/`-32603` for requests with replies),
-  not `404`. Raising TTL cannot extend a stored deadline or revive a
+  the session store fails closed (`500`/`-32603` for requests with replies).
+  A rename can succeed before its parent-directory flush fails. For a
+  non-empty sidecar, inactive or unknown ids and subsequent issuance
+  still require a successful parent flush, even after restart. If the
+  directory cannot be opened for sync, fix its permissions before those
+  operations can succeed. Raising TTL cannot extend a stored deadline or revive a
   tombstoned or pruned id. Lowering TTL can permanently expire four-field
   sessions on the next lookup or issuance. Do not roll the clock back
   across a deadline: before any lookup or issuance sweep records the
@@ -326,7 +330,8 @@ recovery confirming-read HTTP 200 +
 byte-identical message file,
 independent assertion floor; CI runs both suites
 under `pipefail` so a failed test process cannot pass via `tee`).
-`regression.py` has 332 checks, including 77 for TTL, expiry and prune.
+`regression.py` has 346 checks, including 91 for TTL, expiry, prune and
+session durability. CI runs the directory-permission fixtures as non-root.
 `compat_probe.py` binary mode is 372 checks (132 default + 132
 strict + 20 harness + 8 occupied-port identity incl. delayed child,
 first-response protocol-failure no-retry,
