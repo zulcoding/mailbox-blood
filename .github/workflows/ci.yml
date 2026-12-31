@@ -68,7 +68,7 @@ jobs:
         run: |
           set -o pipefail
           python3 regression.py ./mailbox-blood | tee /tmp/regression.out
-          python3 secret_scan.py --require-line /tmp/regression.out "RESULT ALL PASS (310 checks)"
+          python3 secret_scan.py --require-line /tmp/regression.out "RESULT ALL PASS (332 checks)"
       - name: MCP compat probe (simulator, dummy loopback; not a real client)
         run: |
           set -o pipefail

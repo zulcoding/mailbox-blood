@@ -1139,12 +1139,14 @@ fn store_error_body(body: [u8]) -> Option<str> {
 }
 
 // ---------- sessions (one serialized server per sidecar) ----------
-// V2: "+<id> <version> <owner-or-> <unix-seconds>" and
-// "-<id> <unix-seconds>". Timestamp-less legacy records still work.
+// V2: "+<id> <version> <owner-or-> <created> <expires>" and
+// "-<id> <ended>" (unix seconds). Older creations can omit the
+// deadline (derive from current TTL) or all timing (never expire).
 // Validate the entire lifecycle before lookup, append or compaction.
 
 priv const SESSION_PRUNE_RECORDS: u64 = 512
 priv const SESSION_CLOCK_SKEW_SECS: u64 = 300
+priv const SESSION_MAX_TTL_SECS: u64 = 31536000
 
 fn sessions_path() -> str needs { std.sys.Env } {
     let p = data_path()
@@ -1170,17 +1172,12 @@ fn load_session_ttl() -> Option<u64> needs { std.sys.Env } {
     let setting = try { std.sys.Env.var_strict("MAILBOX_BLOOD_SESSION_TTL_SECS")? } catch { _ => return .None }
     let raw = setting ?? return .Some(604800)
     let ttl = session_decimal(raw) ?? return .None
-    if ttl == 0 || ttl > 31536000 { .None } else { .Some(ttl) }
+    if ttl == 0 || ttl > SESSION_MAX_TTL_SECS { .None } else { .Some(ttl) }
 }
 
 fn session_now() -> Option<u64> needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns < 0 { .None } else { .Some(ns.to_u64() / 1000000000) }
-}
-
-fn session_timestamp(raw: str, now: u64) -> Option<u64> {
-    let ts = session_decimal(raw) ?? return .None
-    if ts > now && ts - now > SESSION_CLOCK_SKEW_SECS { .None } else { .Some(ts) }
 }
 
 fn session_aged(ts: Option<u64>, now: u64, ttl: u64) -> bool {
@@ -1208,6 +1205,7 @@ priv struct SessionEntry {
     version: str,
     owner: str,
     created: Option<u64>,
+    expires: Option<u64>,
     terminated: bool,
     ended: Option<u64>,
 }
@@ -1242,6 +1240,7 @@ fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<Sess
     let text = read_session_text(path) ?? return .None
     let entries = try { std.SecureMap.new<str, SessionEntry>()? } catch { _ => return .None }
     let spans: Vec<SessionSpan> = []
+    let future_creations: Vec<str> = []
     let at: u64 = 0
     while at < text.len() {
         let start = at
@@ -1264,17 +1263,30 @@ fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<Sess
         }
         if kind == 43 {
             let n = parts.len()
-            if n < 2 || n > 4 || !supported_version(parts[1].clone()) || entries.contains_str(id) {
+            if n < 2 || n > 5 || !supported_version(parts[1].clone()) || entries.contains_str(id) {
                 return .None
             }
             let owner = if n > 2 { parts[2].clone() } else { "" }
-            if n > 2 && !(n == 4 && owner == "-") && !valid_principal_id(owner) {
+            if n > 2 && !(n >= 4 && owner == "-") && !valid_principal_id(owner) {
                 return .None
             }
-            let created: Option<u64> = if n == 4 { .Some(session_timestamp(parts[3].clone(), now) ?? return .None) } else { .None }
+            let created: Option<u64> = if n >= 4 { .Some(session_decimal(parts[3].clone()) ?? return .None) } else { .None }
+            let expires: Option<u64> = if n == 5 {
+                let start_ts = created ?? return .None
+                let deadline = session_decimal(parts[4].clone()) ?? return .None
+                if deadline <= start_ts || deadline - start_ts > SESSION_MAX_TTL_SECS {
+                    return .None
+                }
+                .Some(deadline)
+            } else { .None }
+            if created is .Some(ts) {
+                if ts > now && ts - now > SESSION_CLOCK_SKEW_SECS {
+                    future_creations.push(id.clone())
+                }
+            }
             entries.insert(id.clone(), SessionEntry {
                 version: parts[1].clone(), owner: if owner == "-" { "" } else { owner },
-                created: created, terminated: false, ended: .None,
+                created: created, expires: expires, terminated: false, ended: .None,
             })
         } else {
             if parts.len() > 2 {
@@ -1284,7 +1296,7 @@ fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<Sess
             if prior.terminated {
                 return .None
             }
-            let ended: Option<u64> = if parts.len() == 2 { .Some(session_timestamp(parts[1].clone(), now) ?? return .None) } else { .None }
+            let ended: Option<u64> = if parts.len() == 2 { .Some(session_decimal(parts[1].clone()) ?? return .None) } else { .None }
             if prior.created is .Some(created) {
                 if ended is .Some(ts) {
                     if ts < created && created - ts > SESSION_CLOCK_SKEW_SECS {
@@ -1293,7 +1305,8 @@ fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<Sess
                 }
             }
             let dead = SessionEntry {
-                version: "", owner: "", created: prior.created, terminated: true, ended: ended,
+                version: "", owner: "", created: prior.created, expires: prior.expires,
+                terminated: true, ended: ended,
             }
             entries.insert(id.clone(), move dead)
         }
@@ -1301,7 +1314,19 @@ fn read_session_history(path: str, now: u64, collect_spans: bool) -> Option<Sess
             spans.push(SessionSpan { id: id, start: start, stop: at })
         }
     }
+    // A decided lifecycle is not invalidated by clock rollback. Only
+    // creations still without a tombstone must pass the wall-skew check.
+    for id in future_creations {
+        let entry = entries.get_view_str(id) ?? return .None
+        if !entry.terminated {
+            return .None
+        }
+    }
     .Some(SessionHistory { entries: entries, text: text, spans: spans })
+}
+
+priv fn session_expired(entry: SessionEntry, now: u64, ttl: u64) -> bool {
+    if entry.expires is .Some(deadline) { now >= deadline } else { session_aged(entry.created, now, ttl) }
 }
 
 // 0 unknown, 1 live, 2 unavailable/corrupt, 3 expired or terminated.
@@ -1310,16 +1335,28 @@ fn session_lookup(id: str, now_arg: Option<u64>, ttl: u64) -> (u64, str, str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Random }
 {
     let now = now_arg ?? return (2, "", "")
-    let history = read_session_history(sessions_path(), now, false) ?? return (2, "", "")
+    let path = sessions_path()
+    let history = read_session_history(path, now, false) ?? return (2, "", "")
     let entry = history.entries.get_view_str(id) ?? return (0, "", "")
-    if entry.terminated || session_aged(entry.created, now, ttl) {
+    if entry.terminated {
+        return (3, "", "")
+    }
+    if session_expired(entry, now, ttl) {
+        // Never report expiry until the decision is durably recorded.
+        let text = history.text.clone()
+        let separator = session_record_separator(text)
+        text.push(separator)
+        text.push("-${id} ${std.text.show(now)}\n")
+        if !write_compacted_sessions(path, text) {
+            return (2, "", "")
+        }
         return (3, "", "")
     }
     (1, entry.version.clone(), entry.owner.clone())
 }
 
 fn session_prunable(entry: SessionEntry, now: u64, ttl: u64) -> bool {
-    let old_create = session_aged(entry.created, now, ttl)
+    let old_create = session_expired(entry, now, ttl)
     if entry.terminated {
         // A new tombstone must age a full TTL even if the creation is
         // already expired; a legacy tombstone gives no retention date.
@@ -1329,24 +1366,38 @@ fn session_prunable(entry: SessionEntry, now: u64, ttl: u64) -> bool {
     }
 }
 
-fn compacted_session_text(history: SessionHistory, now: u64, ttl: u64) -> Option<str> {
-    if history.spans.len() <= SESSION_PRUNE_RECORDS {
-        return .None
-    }
+priv fn write_session_issuance(path: str, history: SessionHistory, now: u64, ttl: u64, record: str) -> bool
+    needs { std.sys.Fs }
+{
+    let prune = history.spans.len() > SESSION_PRUNE_RECORDS
     let kept = ""
+    let tombstones = ""
     let start: u64 = 0
     for span in history.spans {
-        let entry = history.entries.get_view_str(span.id) ?? return .None
-        if session_prunable(entry, now, ttl) {
+        let entry = history.entries.get_view_str(span.id) ?? return false
+        if prune && session_prunable(entry, now, ttl) {
             kept.push(history.text[start..span.start].clone())
             start = span.stop
+        } else if !entry.terminated && session_expired(entry, now, ttl) {
+            // One span per unterminated id. A pruned id needs no tombstone.
+            tombstones.push("-${span.id} ${std.text.show(now)}\n")
         }
     }
-    if start == 0 {
-        return .None
+    if start == 0 && tombstones.len() == 0 {
+        return append_session_record(path, history.text, record)
     }
     kept.push(history.text[start..history.text.len()].clone())
-    .Some(kept)
+    if tombstones.len() > 0 {
+        let separator = session_record_separator(kept)
+        kept.push(separator)
+        kept.push(tombstones)
+    }
+    let separator = session_record_separator(kept)
+    kept.push(separator)
+    kept.push(record)
+    kept.push("\n")
+    // Retained bytes, expiry decisions, and issuance land together.
+    write_compacted_sessions(path, kept)
 }
 
 fn write_compacted_sessions(path: str, text: str) -> bool needs { std.sys.Fs } {
@@ -1361,8 +1412,12 @@ fn write_compacted_sessions(path: str, text: str) -> bool needs { std.sys.Fs } {
     try { std.sys.AtomicFile.commit_durable(move staged, .Stable)?; true } catch { _ => false }
 }
 
+priv fn session_record_separator(existing: str) -> str {
+    if existing.len() > 0 && !existing.ends_with("\n") { "\n" } else { "" }
+}
+
 fn append_session_record(path: str, existing: str, record: str) -> bool needs { std.sys.Fs } {
-    let payload = if existing.len() > 0 && !existing.ends_with("\n") { "\n" } else { "" }
+    let payload = session_record_separator(existing)
     payload.push(record)
     payload.push("\n")
     try {
@@ -1393,6 +1448,10 @@ fn new_session_id() -> Option<str> needs { std.sys.Random } {
 fn session_create(version: str, owner: str, now: u64, ttl: u64) -> Option<str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Random }
 {
+    if ttl > std.u64.MAX - now {
+        return .None
+    }
+    let expires = now + ttl
     let path = sessions_path()
     let history = read_session_history(path, now, true) ?? return .None
     let attempts: u64 = 0
@@ -1405,14 +1464,8 @@ fn session_create(version: str, owner: str, now: u64, ttl: u64) -> Option<str>
             continue
         }
         let principal = if owner.len() == 0 { "-" } else { owner.clone() }
-        let record = "+${id} ${version} ${principal} ${std.text.show(now)}"
-        let appended = if compacted_session_text(history, now, ttl) is .Some(kept) {
-            // On staging or sync error, skip append and do not issue an id.
-            write_compacted_sessions(path, kept) && append_session_record(path, kept, record)
-        } else {
-            append_session_record(path, history.text, record)
-        }
-        if appended {
+        let record = "+${id} ${version} ${principal} ${std.text.show(now)} ${std.text.show(expires)}"
+        if write_session_issuance(path, history, now, ttl, record) {
             return .Some(id)
         }
         return .None

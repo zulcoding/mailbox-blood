@@ -442,8 +442,10 @@ def tombstone_append_ok(before, after, sid):
 
 def creation_record_ok(line, sid, version, owner):
     prefix = re.escape(f"+{sid} {version} {owner}")
-    match = re.fullmatch(prefix + r" (0|[1-9][0-9]{0,19})", line)
-    return match is not None and int(match[1]) < 2**64
+    decimal = r"(0|[1-9][0-9]{0,19})"
+    match = re.fullmatch(prefix + " " + decimal + " " + decimal, line)
+    return (match is not None and int(match[2]) < 2**64
+            and 1 <= int(match[2]) - int(match[1]) <= 31536000)
 
 
 def message_record_ok(record, sender, recipient, subject, body):
@@ -2175,7 +2177,7 @@ def store_failure_probe(binary):
             short = terminated.replace(f"\n-{sid} ".encode(),
                                        f"\n-{sid[:-1]} ".encode(), 1)
             assert short != terminated
-            f.write(short)  # drop last id char, keep v2 timestamp
+            f.write(short)  # drop last id char, keep timestamps
         status, h, resp = cli.rpc(
             "ping", headers=session_headers(sid), rid="ping-23")
         check("[store] truncated tombstone ping 500/-32603, "
@@ -2277,7 +2279,7 @@ def principal_session_probe(binary):
     with tempfile.TemporaryDirectory(prefix="mailbox-principal-compat-") as tmp:
         data = os.path.join(tmp, "mailbox.db")
         sidecar = data + ".sessions"
-        # Seed a real legacy-mode initialize (v2 unowned record).
+        # Seed a real legacy-mode initialize (unowned 5-field record).
         # Regression separately seeds the old timestamp-less formats.
         old = Spawned(binary, data=data)
         old.stop(cleanup=False)

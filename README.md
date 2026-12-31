@@ -147,7 +147,7 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   before any lookup/append/prune) → `500`/`-32603`
   preserving each identifiable JSON-RPC request id (batch
   elements included), never `404`/resurrection,
-  and the id recovers with the store; protocol header unsupported
+  and still-live ids recover with the store; protocol header unsupported
   or mismatching the negotiated session version → `400`
   (live-id `initialize` included, no session issued), absent
   header assumed
@@ -173,21 +173,30 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   `MCP-Protocol-Version`, `Mcp-Session-Id`, `Content-Type`), with
   CORS echo/expose + preflight for allowed browser origins
 - Sessions are file-backed (`<data>.sessions`) and survive restart with
-  the same principal ID. `MAILBOX_BLOOD_SESSION_TTL_SECS` is the lifetime
-  from creation, not from last use: default `604800` (7 days), canonical
-  decimal `1..31536000` (no leading zeros). Invalid values, including empty
-  or non-UTF-8, refuse startup. Timestamp-less legacy sessions don't
-  expire. Expired ids get `404` before ownership checks, also on DELETE
-  and when opening `/events`; re-initialize without the expired id.
-- A successful initialize can compact a validated history with more than
-  512 records, keeping live sessions and recent tombstones. Retention is
-  one TTL (from termination for timestamped tombstones, from creation for
-  expired records without a tombstone); legacy tombstones without dates
-  are kept. This is a prune trigger, not a hard size cap: live, retained and
-  legacy history can exceed it. Ids still in history cannot be reissued;
-  after pruning only a 128-bit random collision could reuse an id, not a
-  guarantee of permanent uniqueness. See [COMPAT.md](COMPAT.md) for
-  clock-skew rules, append/compaction durability and failure behavior.
+  the same principal ID. Each new session stores an absolute deadline:
+  creation time plus `MAILBOX_BLOOD_SESSION_TTL_SECS` at issuance, not time
+  since last use. TTL defaults to `604800` (7 days); it must be canonical
+  decimal `1..31536000` (no leading zeros) or startup fails. Pre-fix
+  four-field records derive expiry from creation plus the current TTL;
+  untimed legacy sessions never expire.
+- Lookup records expiry durably before returning `404`, before checking
+  ownership, including on DELETE and when opening `/events`. Expiry does
+  not close existing streams. Issuance also records any expired ids it
+  doesn't prune, in the same write as the new session. If that write fails,
+  the session store fails closed (`500`/`-32603` for requests with replies),
+  not `404`. Raising TTL cannot extend a stored deadline or revive a
+  tombstoned or pruned id. Lowering TTL can permanently expire four-field
+  sessions on the next lookup or issuance. Do not roll the clock back
+  across a deadline: before any lookup or issuance sweep records the
+  decision, rollback can delay expiry; afterwards, it cannot undo it.
+  Re-initialize without the expired id; there is no un-expire operation.
+- Issuance can prune a validated history above 512 records, keeping live
+  sessions and any terminated pair that has not aged a full current TTL
+  since termination or whose timed creation hasn't expired. Untimed
+  tombstones are kept. This is a prune trigger, not a hard size cap. Ids
+  still in history cannot be reissued; after pruning, non-reuse relies on
+  128-bit random ids. See [COMPAT.md](COMPAT.md) for clock skew, durability,
+  and how restoring an older sidecar can revive terminated ids.
 
 Storage: `pkg/bsqlite` (pure-Blood SQLite) in WAL mode with
 `synchronous=FULL`. `MAILBOX_BLOOD_DATA` is the database path
@@ -317,7 +326,7 @@ recovery confirming-read HTTP 200 +
 byte-identical message file,
 independent assertion floor; CI runs both suites
 under `pipefail` so a failed test process cannot pass via `tee`).
-`regression.py` has 310 checks, including 55 for TTL, expiry and prune.
+`regression.py` has 332 checks, including 77 for TTL, expiry and prune.
 `compat_probe.py` binary mode is 372 checks (132 default + 132
 strict + 20 harness + 8 occupied-port identity incl. delayed child,
 first-response protocol-failure no-retry,

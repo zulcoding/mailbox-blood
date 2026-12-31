@@ -51,45 +51,64 @@ Spec basis: MCP Streamable HTTP transport + lifecycle, revisions
   is **500** with JSON-RPC `-32603` preserving each identifiable
   request id, never 404 — the client
   must not discard a possibly-live session for a storage outage,
-  and the same id works again once the store is restored
+  and a still-live id works again once the store is restored
   (probe `[store]` + regression section 13).
-  Sessions survive restart in `<data>.sessions`. V2 records are
-  `+<id> <version> <owner-or-dash> <created_unix_secs>` and
-  `-<id> <terminated_unix_secs>`; `-` in the owner field means no
-  principal. The legacy two- and three-field creation records and
-  one-field tombstones still work; timestamp-less live records do
-  not expire. Timestamps are canonical ASCII unsigned decimal (no
-  leading zeros except `0`). Future timestamps up to 300 seconds
-  ahead are accepted without aging; a larger gap is corruption until
-  the clock recovers or the history is repaired. Termination more
-  than 300 seconds before creation is also corruption. Age uses wall
-  time, not monotonic time across restarts: a backwards step can
-  delay expiry (or make an unpruned id live again); expiry is not a
-  substitute for explicit termination. Existing `/events` streams
-  are not closed by expiry; the check is at subscription time.
+  Sessions survive restart in `<data>.sessions`. New records are
+  `+<id> <version> <owner-or-dash> <created_unix_secs> <expires_unix_secs>`
+  and `-<id> <terminated_unix_secs>`; `-` in the owner field means no
+  principal. Timestamps are canonical ASCII unsigned decimal (no leading
+  zeros except `0`); the deadline must be 1..31536000 seconds after
+  creation. Only creation timestamps for ids without tombstones have
+  a wall-skew limit: more than 300 seconds ahead is corruption.
+  Terminated pairs stay terminated after clock rollback, but termination
+  more than 300 seconds before creation is still corruption.
+
   `MAILBOX_BLOOD_SESSION_TTL_SECS` defaults to `604800` (7 days),
   accepts canonical ASCII decimal `1..31536000`, and invalid values
-  (including empty or non-UTF-8) prevent startup. The configured TTL
-  applies to existing timestamped records on restart; changing it can
-  change their expiry. At `now - created >= TTL` a session expires.
+  (including empty or non-UTF-8) prevent startup. New sessions store
+  creation plus the TTL at issuance and expire at `now >= expires`,
+  independent of later TTL changes. Pre-fix four-field records derive
+  their deadline from creation plus the current TTL until expiry is
+  recorded or they are pruned. Legacy two- and three-field creation
+  records never expire; one-field tombstones are still accepted.
+
+  Lookup durably records expiry with a tombstone before returning 404.
+  Issuance also sweeps all expired ids without tombstones, except ids
+  pruned in that write. A failed expiry write is a store failure
+  (**500**/`-32603` for requests with replies), never a 404 or a live
+  session. Repeated 404s for a tombstoned id do not write. Raising TTL
+  cannot revive tombstoned or pruned ids, or extend a persisted deadline.
+  Lowering TTL can permanently expire four-field sessions on lookup or
+  issuance; it is not a reversible knob. Existing `/events` streams are
+  not closed by expiry; the check may record expiry at subscription time.
+
+  Do not roll the clock back across a deadline. Rollback before any
+  post-deadline lookup of that id or issuance sweep can delay expiry
+  (and excessive future skew in an unterminated record can make the
+  store unavailable). Rollback cannot undo a recorded expiry or prune.
+  For a mistaken expiry decision, re-initialize without the old id;
+  there is no un-expire operation. Offline sidecar repair is manual.
 - **Compaction**: on issuance, if the validated sidecar has **more
-  than 512 records** and something can be dropped, replace it with
-  the exact bytes of retained records in order. Drop expired creations
-  without tombstones and terminated pairs only after a full TTL from
-  the tombstone (and from creation if timestamped). Pairs with an
-  untimed tombstone are retained. No background task; this threshold
-  is not a hard cap on live, retained or legacy history. Id allocation
-  checks the complete pre-prune history (including expired ids); after
-  pruning, non-reuse relies on 128-bit random ids, not a permanent list.
+  than 512 records** and something can be dropped, keep the exact bytes
+  of retained records in order. An expired creation can be dropped
+  directly. A terminated pair can be dropped only after a full current
+  TTL from its timed tombstone and, if creation is timed, once its
+  persisted deadline has passed (five fields) or it has aged a full
+  current TTL (four fields). Keep untimed tombstones and untimed live
+  records. No background task; the threshold is not a hard cap. Id
+  allocation checks the complete pre-prune history; after pruning,
+  non-reuse relies on 128-bit random ids, not a permanent list.
   The sidecar must be a regular file, owned by one server instance.
-  Compaction stages a `0600` file, flushes it, atomically renames it
-  and flushes the parent directory. A compaction I/O failure returns
-  **500** without issuing an id; a post-rename directory flush failure
-  can leave the compacted file in place, but no new record is appended.
-  Normal appends still don't fsync. Corrupt history is never rewritten.
-  Older binaries cannot read v2. Back up the sidecar for a rollback;
-  restoring an older snapshot may discard later terminations, so do not
-  silently reuse it as authoritative session history.
+  Durable writes for expiry or compaction stage a `0600` file, flush
+  it, atomically rename it and flush the parent directory. An issuance
+  rewrite includes the sweep tombstones before the creation record. On
+  failure no id is returned; a post-rename directory flush failure can
+  leave the replacement in place, including any new record. Normal
+  appends still don't fsync. Corrupt history is never rewritten.
+  The previous four-field reader rejects five-field records. Back up
+  the sidecar for a rollback; restoring an older snapshot may discard
+  later terminations and revive those sessions, so do not silently reuse
+  it as authoritative session history.
 - **Missing session id**: by default a request without
   `Mcp-Session-Id` is still served (legacy stateless CLI/daemon
   behaviour, and what `smoke_bench.py`/`regression.py` use).
@@ -285,9 +304,10 @@ uses a keyed lifecycle index (near-linear): a regression seeds
 8,000 terminated sessions plus one live session and asserts
 ping, terminated reuse, healthz, and fresh initialize all
 complete well under the quadratic predecessor's ~8.7 s. The
-310-check regression suite also verifies TTL startup refusal, all
-expired routes, legacy/ownership behavior, corruption without mutation,
-byte preservation through compaction, and compaction write failure.
+332-check regression suite also verifies TTL startup refusal, expiry
+on all session routes, legacy/ownership behavior, non-revival after a TTL
+raise or clock rollback, corruption without mutation, byte preservation
+through compaction, and expiry/compaction staging failures.
 Initialize assertions are exact (HTTP status, mutually
 exclusive success/error envelopes — never `result` alongside
 `error` — correlation id with exact JSON type — boolean
