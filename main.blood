@@ -1407,6 +1407,7 @@ fn session_create(version: str, owner: str, now: u64, ttl: u64) -> Option<str>
         let principal = if owner.len() == 0 { "-" } else { owner.clone() }
         let record = "+${id} ${version} ${principal} ${std.text.show(now)}"
         let appended = if compacted_session_text(history, now, ttl) is .Some(kept) {
+            // On staging or sync error, skip append and do not issue an id.
             write_compacted_sessions(path, kept) && append_session_record(path, kept, record)
         } else {
             append_session_record(path, history.text, record)

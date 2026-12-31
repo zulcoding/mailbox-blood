@@ -136,15 +136,15 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   2025-03-26, legacy 2024-11-05); unsupported negotiates to
   2025-06-18; missing/non-string is `-32602` with no session issued
 - Successful `initialize` issues `Mcp-Session-Id: mb-<128-bit hex>`
-  + `MCP-Protocol-Version`; unknown/terminated session → `404`,
+  + `MCP-Protocol-Version`; unknown, terminated or expired session → `404`,
   including an `initialize` carrying such an id (re-initialize
   without it; a live id re-issues fresh); session-store I/O
   failure/corruption (including truncated/malformed persisted
   session ids in creation records or tombstones, and
   lifecycle-inconsistent histories: duplicate creation, creation
   after termination, termination without creation, duplicate
-  termination — validated over the whole append-only history
-  before any lookup/append, ids never reused) → `500`/`-32603`
+  termination, malformed timestamps — validated over the whole history
+  before any lookup/append/prune) → `500`/`-32603`
   preserving each identifiable JSON-RPC request id (batch
   elements included), never `404`/resurrection,
   and the id recovers with the store; protocol header unsupported
@@ -172,8 +172,22 @@ only, no real ChatGPT/Dot/Gemini/Muse client has connected yet**):
   rule for duplicate/non-UTF-8 `Authorization`,
   `MCP-Protocol-Version`, `Mcp-Session-Id`, `Content-Type`), with
   CORS echo/expose + preflight for allowed browser origins
-- Sessions are file-backed (`<data>.sessions`), survive restart (same
-  principal ID), and do not expire. No OAuth yet.
+- Sessions are file-backed (`<data>.sessions`) and survive restart with
+  the same principal ID. `MAILBOX_BLOOD_SESSION_TTL_SECS` is the lifetime
+  from creation, not from last use: default `604800` (7 days), canonical
+  decimal `1..31536000` (no leading zeros). Invalid values, including empty
+  or non-UTF-8, refuse startup. Timestamp-less legacy sessions don't
+  expire. Expired ids get `404` before ownership checks, also on DELETE
+  and when opening `/events`; re-initialize without the expired id.
+- A successful initialize can compact a validated history with more than
+  512 records, keeping live sessions and recent tombstones. Retention is
+  one TTL (from termination for timestamped tombstones, from creation for
+  expired records without a tombstone); legacy tombstones without dates
+  are kept. This is a prune trigger, not a hard size cap: live, retained and
+  legacy history can exceed it. Ids still in history cannot be reissued;
+  after pruning only a 128-bit random collision could reuse an id, not a
+  guarantee of permanent uniqueness. See [COMPAT.md](COMPAT.md) for
+  clock-skew rules, append/compaction durability and failure behavior.
 
 Storage: `pkg/bsqlite` (pure-Blood SQLite) in WAL mode with
 `synchronous=FULL`. `MAILBOX_BLOOD_DATA` is the database path
@@ -193,7 +207,7 @@ corrupt database, or a missing main file with a WAL sidecar, fails
 closed with `-32603` instead of reading empty or being rebuilt. A
 post also fails if `next_id` doesn't exceed every message and ack ID.
 Restoring valid storage recovers without restarting. Sessions stay in
-the append-only `<data>.sessions` sidecar.
+the separate `<data>.sessions` sidecar.
 
 Legacy JSONL is import-only: set `MAILBOX_BLOOD_IMPORT_JSONL` to the
 old file and it is imported once into a fresh database on first
@@ -293,7 +307,7 @@ exactly (exact tools/list body incl. surviving-session and
 first-restart, exact ping/healthz, complete tool content shape
 — appended null item or image-typed block fails), DELETE
 proven by pre-DELETE sidecar bytes preserved plus exactly the
-`-<sid>` tombstone appended (creation-removal-only fails),
+`-<sid> <unix-seconds>` tombstone appended (creation-removal-only fails),
 live sibling + sidecar-prefix across the second restart
 (tombstone != history loss), harness mutation self-tests for
 all three validators, URL-mode observed ids proven
@@ -303,7 +317,8 @@ recovery confirming-read HTTP 200 +
 byte-identical message file,
 independent assertion floor; CI runs both suites
 under `pipefail` so a failed test process cannot pass via `tee`).
-`compat_probe.py` binary mode is 352 checks (132 default + 132
+`regression.py` has 310 checks, including 55 for TTL, expiry and prune.
+`compat_probe.py` binary mode is 372 checks (132 default + 132
 strict + 20 harness + 8 occupied-port identity incl. delayed child,
 first-response protocol-failure no-retry,
 token-bound replacement, KeyboardInterrupt startup and SIGINT
@@ -313,7 +328,7 @@ failure/corruption/inconsistent-history/batch + 3 opaque-Origin
 allowlist-override + 24 URL-mode
 validation/token/replacement (structured observed-401 proof,
 original fixtures cleaned on every handoff path)
-+ 1 independent assertion floor); both scripts print their exact
++ 20 principal/session + 1 independent assertion floor); both scripts print their exact
 count and fail below their literal floor constants.
 
 ## Bench 2026-12-27 (JSONL era; bsqlite numbers in BENCH.md), measured at commit `b5d57ff` (fixture: 1000 seeded messages to bob, body 64 B;
@@ -353,8 +368,7 @@ read p50 0.765ms on a ~1001-line file the bench itself had written.
   parallelize `handle`, but storage appends/id allocation would need a
   mutex (and reads a shared cache or RwLock) to stay correct; not tried.
 - No TLS (unaudited in Blood anyway), no OAuth, no server-initiated MCP
-  stream (`GET /mcp` 405),
-  sessions never expire/prune, no dedupe/threading, `limit` clamped
+  stream (`GET /mcp` 405), no dedupe/threading, `limit` clamped
   at 10000. Real-client compat is unproven — see COMPAT.md.
 - Rootless Podman port publish was not reachable from the Oracle host in
   the first spike; smoke/bench run on container loopback.
